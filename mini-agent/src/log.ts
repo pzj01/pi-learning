@@ -13,7 +13,7 @@ export interface Logger {
   assistant: (message: ChatCompletionAssistantMessageParam) => void
   tool: (message: ChatCompletionMessageToolCall) => void
   finish: (finishReason: DeepseekChoice['finish_reason']) => void
-  error: (error: Error) => void
+  error: (error: Error | string) => void
 }
 
 function setup(params: ChatCompletionCreateParamsNonStreaming) {

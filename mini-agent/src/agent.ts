@@ -1,28 +1,36 @@
 import type {
   ChatCompletionCreateParamsNonStreaming,
   ChatCompletionToolMessageParam,
-  DeepseekChoice,
 } from 'openai/resources/chat/completions'
-import process from 'node:process'
-import { OpenAI } from 'openai'
-import logger from './log'
+import type { Logger } from './log'
+import type { ChatModel } from './model'
+import defaultLogger from './log'
 import { executeTool, tools } from './tool'
-import 'dotenv/config'
 
-export const openai = new OpenAI({
-  apiKey: process.env.DEEPSEEK_API_KEY,
-  baseURL: process.env.DEEPSEEK_API_BASE,
-})
+interface AgentOptions {
+  model: ChatModel
+  maxTurns?: number
+  logger?: Logger
+}
 
-const MAX_TURNS = 8
+export async function run(userMessage: string, options: AgentOptions): Promise<string> {
+  const {
+    model,
+    maxTurns = 5,
+    logger = defaultLogger,
+  } = options
 
-export async function run() {
+  if (userMessage.length === 0) {
+    logger.error(new Error('User message is empty'))
+    return ''
+  }
+
   const context: ChatCompletionCreateParamsNonStreaming = {
     // 上下文消息列表，包含用户输入和助手的回复
     messages: [
       {
         role: 'user',
-        content: '请计算 1500 除以 3',
+        content: userMessage,
       },
     ],
     model: 'deepseek-flash',
@@ -38,45 +46,38 @@ export async function run() {
   logger.setup(context)
 
   // agent loop
-  while (turn < MAX_TURNS) {
+  while (turn < maxTurns) {
     try {
-      const completion = await openai.chat.completions.create(context)
+      const completion = await model.create(context)
 
-      const { message, finish_reason } = completion.choices[0] as DeepseekChoice
+      const { message, finish_reason } = completion.choices[0]
       context.messages.push(message)
-
-      // 回复结束，退出循环
-      if (
-        finish_reason === 'stop'
-        || finish_reason === 'length'
-        || finish_reason === 'content_filter'
-        || finish_reason === 'insufficient_system_resource'
-        || finish_reason === 'aborted'
-      ) {
-        logger.finish(finish_reason)
-        return message.content
-      }
 
       const toolCalls = message.tool_calls || []
 
-      // 如果有工具调用，执行工具并将结果加入消息列表
-      if (finish_reason === 'tool_calls' && toolCalls?.length) {
-        for (const toolCall of toolCalls) {
-          logger.tool(toolCall)
-          const result = await executeTool(toolCall)
-          const message: ChatCompletionToolMessageParam = {
-            role: 'tool',
-            content: '',
-            tool_call_id: toolCall.id,
-          }
-          if (result.ok) {
-            message.content = result.content
-          }
-          else {
-            message.content = `Error executing tool: ${result.error.message}`
-          }
-          context.messages.push(message)
+      // 判据只建在「模型这一轮有没有要求我干活」上。
+      // finish_reason 的取值域由服务器决定，穷举不完；它只用于报告停止原因，不决定是否停止。
+      if (toolCalls.length === 0) {
+        logger.finish(finish_reason)
+        return message.content ?? ''
+      }
+
+      // 有工具调用时执行工具，并把每个结果都回传成 tool 消息，保证每个 tool_call_id 的账是平的
+      for (const toolCall of toolCalls) {
+        logger.tool(toolCall)
+        const result = await executeTool(toolCall)
+        const message: ChatCompletionToolMessageParam = {
+          role: 'tool',
+          content: '',
+          tool_call_id: toolCall.id,
         }
+        if (result.ok) {
+          message.content = result.content
+        }
+        else {
+          message.content = `Error executing tool: ${result.error.message}`
+        }
+        context.messages.push(message)
       }
 
       logger.assistant(message)
@@ -89,4 +90,5 @@ export async function run() {
   }
 
   logger.error('Max turns reached')
+  return ''
 }

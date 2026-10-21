@@ -11,4 +11,5 @@ declare module 'openai/resources/chat/completions' {
       | 'length'
       | 'content_filter'
   }
+  export type DeepseekChatCompletion = Omit<ChatCompletion, 'choices'> & { choices: DeepseekChoice[] }
 }
