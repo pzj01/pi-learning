@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 4 课 · 让 Agent 记住上一句话</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<header class="lesson-header">
+  <p class="lesson-header__eyebrow">AI Agent 开发 · 第 4 课</p>
+  <h1>让 Agent 记住上一句话</h1>
+  <p class="lesson-header__lead">
+    第 3 课的 <code>run()</code> 是一问一答：每次调用都从空历史开始，回答完就把 <code>messages</code> 丢掉。
+    这一课把历史提升为<strong>会话状态</strong>，让第二次提问能接着第一次说，并用 4 个测试钉住
+    「历史该多长、顺序对不对、两个会话会不会串味」。
+  </p>
+  <p class="lesson-header__meta">
+    <span>⏱ 约 50 分钟</span>
+    <span>🎯 ROADMAP 阶段 2「多轮对话：历史消息如何累积」</span>
+    <span>🔧 改 <code>agent.ts</code> / <code>index.ts</code> / <code>model.ts</code>，新增 4 个 session 测试</span>
+  </p>
+</header>
+
+<main>
+
+<h2><span class="num">1</span>这一课要赢下什么</h2>
+
+<p>先看一段你现在<strong>做不到</strong>的对话：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">目标：同一份历史，连续两问</div>
+<pre><code>你：5 + 3 等于几
+Agent：8
+你：再乘以 2
+Agent：16</code></pre>
+</div>
+
+<p>第二句话里没有出现 <code>5</code>、<code>3</code>，也没有出现 <code>8</code>。模型之所以能算出 <code>16</code>，唯一的依据是<strong>第一轮的问答还在它这次请求的 <code>messages</code> 里</strong>。这就是多轮对话的全部秘密，也是本课要亲手搭起来的东西。</p>
+
+<div class="callout callout--try">
+  <span class="callout__label">本节课的小胜利</span>
+  <p><strong>一个 session 连续问两句，第二次请求里能看到第一轮的完整问答。</strong>具体来说：</p>
+  <ol style="margin:.6em 0 0;padding-left:1.3em">
+    <li>连续两问：第二轮请求是 <span class="role role--user">user</span> → <span class="role role--assistant">assistant</span> → <span class="role role--user">user</span></li>
+    <li>第一轮调过工具：第二轮请求里的 <span class="role role--tool">tool</span> 消息和 <code>tool_call_id</code> 仍然完整</li>
+    <li>两个 session 各自持有历史，互不污染</li>
+    <li>空消息不调用模型，也不写进历史</li>
+  </ol>
+  <p style="margin-top:.6em">加上第 3 课的 6 个测试，一共 <strong>10 个测试全绿</strong>，仍然不联网。</p>
+</div>
+
+<h2><span class="num">2</span>先纠正一个直觉：模型不记得你</h2>
+
+<p>很多人第一次做多轮对话时会以为「服务器那边保存着我们的聊天记录」。<strong>不是的。</strong>Chat Completions API 是<strong>无状态</strong>的：每次请求都是一次独立的计算，模型看不到上一次请求的任何内容。</p>
+
+<p>所谓「记住」，是客户端每次把<strong>整段历史重新发过去</strong>。第一轮请求长这样：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">第一轮请求的 messages</div>
+<pre><code>[
+  { role: 'user', content: '5 + 3 等于几' },
+]</code></pre>
+</div>
+
+<p>拿到回答 <code>8</code> 之后，第二轮请求必须变成：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">第二轮请求的 messages</div>
+<pre><code>[
+  { role: 'user', content: '5 + 3 等于几' },
+  { role: 'assistant', content: '8' },
+  { role: 'user', content: '再乘以 2' },
+]</code></pre>
+</div>
+
+<p>注意两件事：</p>
+
+<ul style="padding-left:1.3em">
+  <li><strong>assistant 的回答也要发回去。</strong>只发 user 消息，模型不知道上一轮自己说了什么。</li>
+  <li><strong>顺序就是对话本身。</strong>数组的顺序错了，模型看到的对话就错了。</li>
+</ul>
+
+<div class="callout callout--why">
+  <span class="callout__label">这一课真正要记住的一句话</span>
+  <p><strong>会话不是模型的能力，是你在客户端维护的数据结构。</strong></p>
+  <p style="margin-top:.6em">模型只负责「给定一段消息，续写下一段」。记忆、持久化、历史裁剪，全是 harness 的工作。你之前说的「Agent = LLM + Harness」，这里就是 Harness 最具体的一块。</p>
+</div>
+
+<ol class="flow">
+  <li>messages</li>
+  <li>请求模型</li>
+  <li>assistant 写回</li>
+  <li>追加下一条 user</li>
+  <li>再次请求</li>
+  <li>最终回答</li>
+</ol>
+
+<h2><span class="num">3</span>现在的 <code>run()</code> 为什么记不住</h2>
+
+<p>看第 3 课结束时的代码（节选）：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/agent.ts（现有代码，节选）</div>
+<pre><code><span class="tok-kw">export async function</span> <span class="tok-fn">run</span>(userMessage: <span class="tok-kw">string</span>, options: AgentOptions): Promise&lt;<span class="tok-kw">string</span>&gt; {
+  <span class="tok-kw">const</span> context: ChatCompletionCreateParamsNonStreaming = {
+    <span class="tok-com">// 每次调用都新建一个数组，只放这一条 user 消息</span>
+    messages: [{ role: <span class="tok-str">'user'</span>, content: userMessage }],
+    <span class="tok-com">// …</span>
+  }
+
+  <span class="tok-com">// …循环结束后 return</span>
+}</code></pre>
+</div>
+
+<p>这段代码没有 bug——它只是<strong>只解决了一问一答</strong>。三个事实决定了它记不住：</p>
+
+<div class="cards">
+  <div class="card">
+    <p><strong>数组是局部的</strong></p>
+    <p><code>messages</code> 在每次 <code>run()</code> 里新建，上一轮的历史根本不在里面。</p>
+  </div>
+  <div class="card">
+    <p><strong>生命周期太短</strong></p>
+    <p><code>run()</code> 返回后，<code>context</code> 是局部变量，随函数调用一起被回收。</p>
+  </div>
+  <div class="card">
+    <p><strong>没有「会话」这个概念</strong></p>
+    <p>调用方只能拿到一个字符串答案，拿不到「这段对话还在继续」的东西。</p>
+  </div>
+</div>
+
+<div class="recall">
+  <span class="recall__label">动手前，先预测</span>
+  <p>凭直觉回答，再展开对照：</p>
+  <ol>
+    <li>如果把 <code>messages</code> 从函数里挪到<strong>模块顶层</strong>，两次 <code>run()</code> 之间会共享历史吗？这是不是你想要的？</li>
+    <li>如果在 <code>send()</code> 里每次<strong>重新创建一个空数组</strong>，第二次请求会看到第一轮吗？</li>
+    <li>连续两问时，<strong>第二次请求</strong>的 <code>messages</code> 应该有<strong>几条</strong>消息？分别是什么角色？</li>
+  </ol>
+  <details>
+    <summary>先自己回答再展开</summary>
+    <p><strong>1.</strong> 会共享。这听起来像「记住了」，但它是<strong>所有调用方共享同一份记忆</strong>：用户 A 的历史会漏给用户 B，测试之间也会互相污染。第 2 课你已经遇到过一次这个 bug。</p>
+    <p><strong>2.</strong> 不会。每次 <code>send()</code> 都从零开始，模型永远只能看到最后一句。表现就是「Agent 失忆」。</p>
+    <p><strong>3.</strong> 三条：<span class="role role--user">user</span>、<span class="role role--assistant">assistant</span>、<span class="role role--user">user</span>。如果第一轮调过工具，还要多出 <span class="role role--assistant">assistant(tool_calls)</span> 和 <span class="role role--tool">tool</span>。</p>
+  </details>
+</div>
+
+<h2><span class="num">4</span>顺手修掉一个隐藏依赖（3 分钟）</h2>
+
+<p>第 3 课说「测试不需要 API key」。但你现在 <code>model.ts</code> 里是这样的：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/model.ts（现有代码，节选）</div>
+<pre><code><span class="tok-kw">const</span> openaiClient = <span class="tok-kw">new</span> <span class="tok-fn">OpenAI</span>({
+  apiKey: process.env.DEEPSEEK_API_KEY,
+  baseURL: process.env.DEEPSEEK_API_BASE,
+})</code></pre>
+</div>
+
+<p><code>new OpenAI()</code> 在<strong>模块加载时</strong>就校验凭据。你的测试现在能跑，是因为项目里恰好有 <code>.env</code>；换一台没有 <code>.env</code> 的机器，<code>import './model'</code> 会直接抛 <code>Missing credentials</code>。把它改成懒加载：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/model.ts（节选，替换上面的 client）</div>
+<pre><code><span class="tok-com">// 懒加载：模块被 import 时不校验 key，只有真的请求模型时才创建 client</span>
+<span class="tok-kw">let</span> client: OpenAI | <span class="tok-kw">undefined</span>
+
+<span class="tok-kw">function</span> <span class="tok-fn">getClient</span>(): OpenAI {
+  client ??= <span class="tok-kw">new</span> <span class="tok-fn">OpenAI</span>({
+    apiKey: process.env.DEEPSEEK_API_KEY,
+    baseURL: process.env.DEEPSEEK_API_BASE,
+  })
+  <span class="tok-kw">return</span> client
+}
+
+<span class="tok-kw">export const</span> deepseek: ChatModel = {
+  create: <span class="tok-kw">async</span> params =&gt; <span class="tok-fn">getClient</span>().chat.completions.<span class="tok-fn">create</span>(params),
+}</code></pre>
+</div>
+
+<p><code>??=</code> 的意思是「左边是 <code>undefined</code> 时才赋值」。第一次真正调用模型时创建 client，之后复用。生产行为不变，但测试进程可以在没有 key 的情况下完整加载模块。</p>
+
+<div class="callout callout--warn">
+  <span class="callout__label">这不是本课主线</span>
+  <p>不做这一步，只要你的 <code>.env</code> 还在，测试照样能过。但它决定了「测试不依赖凭据」这句话是不是真的。<strong>依赖边界要经得起「换一台干净机器」的检验。</strong></p>
+</div>
+
+<h2><span class="num">5</span>设计：把状态和循环拆开</h2>
+
+<p>最直接的想法是「给 <code>run()</code> 加一个 <code>messages</code> 参数」。可以，但调用方就得自己管数组、自己 push user 消息，容易漏。更好的切法是<strong>让一个对象拥有状态</strong>：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">目标 API</div>
+<pre><code><span class="tok-kw">const</span> session = <span class="tok-fn">createSession</span>({ model, maxTurns: <span class="tok-num">5</span> })
+
+<span class="tok-kw">const</span> first = <span class="tok-kw">await</span> session.<span class="tok-fn">send</span>(<span class="tok-str">'5 + 3 等于几'</span>)
+<span class="tok-kw">const</span> second = <span class="tok-kw">await</span> session.<span class="tok-fn">send</span>(<span class="tok-str">'再乘以 2'</span>)</code></pre>
+</div>
+
+<p>这里没有用 <code>class</code>。JavaScript 的<strong>闭包</strong>已经足够：<code>createSession()</code> 里定义一个 <code>messages</code> 数组，返回的 <code>send</code> 函数始终引用它。这个数组活多久，会话就能记多久。</p>
+
+<p>拆成两块：</p>
+
+<table>
+  <thead>
+    <tr><th>部分</th><th>职责</th><th>知道什么</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>createSession()</code></td>
+      <td>拥有历史；<code>send()</code> 追加 user 消息、构造请求</td>
+      <td>会话状态、模型配置</td>
+    </tr>
+    <tr>
+      <td><code>runLoop()</code></td>
+      <td>执行一次完整的「请求 → 工具 → 再请求」循环</td>
+      <td>只知道自己收到的 <code>context</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<p>这样拆的好处：循环逻辑不用知道「历史从哪来」，会话逻辑也不用重复写循环。<code>run()</code> 仍然保留，作为「一次性会话」的快捷方式，现有调用方不用改。</p>
+
+<h2><span class="num">6</span>动手 ①：改 <code>agent.ts</code></h2>
+
+<p>把 <code>agent.ts</code> 换成下面的结构。核心改动都用中文注释标出来了。</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/agent.ts</div>
+<pre><code><span class="tok-kw">import type</span> {
+  ChatCompletionCreateParamsNonStreaming,
+  ChatCompletionMessageParam,
+  ChatCompletionToolMessageParam,
+} <span class="tok-kw">from</span> <span class="tok-str">'openai/resources/chat/completions'</span>
+<span class="tok-kw">import type</span> { Logger } <span class="tok-kw">from</span> <span class="tok-str">'./log'</span>
+<span class="tok-kw">import type</span> { ChatModel } <span class="tok-kw">from</span> <span class="tok-str">'./model'</span>
+<span class="tok-kw">import</span> defaultLogger <span class="tok-kw">from</span> <span class="tok-str">'./log'</span>
+<span class="tok-kw">import</span> { executeTool, tools } <span class="tok-kw">from</span> <span class="tok-str">'./tool'</span>
+
+<span class="tok-kw">export interface</span> AgentOptions {
+  model: ChatModel
+  maxTurns?: <span class="tok-kw">number</span>
+  logger?: Logger
+}
+
+<span class="tok-kw">export interface</span> Session {
+  send: (userMessage: <span class="tok-kw">string</span>) =&gt; Promise&lt;<span class="tok-kw">string</span>&gt;
+  <span class="tok-com">// 只读视图：外部可以展示或断言历史，但不应该绕过 send() 直接改写</span>
+  getMessages: () =&gt; <span class="tok-kw">readonly</span> ChatCompletionMessageParam[]
+}
+
+<span class="tok-kw">interface</span> LoopOptions {
+  model: ChatModel
+  maxTurns: <span class="tok-kw">number</span>
+  logger: Logger
+}
+
+<span class="tok-kw">export function</span> <span class="tok-fn">createSession</span>(options: AgentOptions): Session {
+  <span class="tok-kw">const</span> {
+    model,
+    maxTurns = <span class="tok-num">5</span>,
+    logger = defaultLogger,
+  } = options
+
+  <span class="tok-com">// 会话状态：活得比单次 send() 更久。</span>
+  <span class="tok-com">// 必须每个 session 各自一份 —— 放到模块级会让两个用户共享历史。</span>
+  <span class="tok-kw">const</span> messages: ChatCompletionMessageParam[] = []
+
+  <span class="tok-kw">return</span> {
+    getMessages: () =&gt; messages,
+
+    <span class="tok-kw">async</span> <span class="tok-fn">send</span>(userMessage) {
+      <span class="tok-kw">if</span> (userMessage.length === <span class="tok-num">0</span>) {
+        logger.<span class="tok-fn">error</span>(<span class="tok-kw">new</span> <span class="tok-fn">Error</span>(<span class="tok-str">'User message is empty'</span>))
+        <span class="tok-kw">return</span> <span class="tok-str">''</span>
+      }
+
+      <span class="tok-com">// 追加而不是替换：第二轮请求必须能看到第一轮留下的全部历史</span>
+      messages.<span class="tok-fn">push</span>({ role: <span class="tok-str">'user'</span>, content: userMessage })
+
+      <span class="tok-kw">const</span> context: ChatCompletionCreateParamsNonStreaming = {
+        messages,
+        model: <span class="tok-str">'deepseek-flash'</span>,
+        reasoning_effort: <span class="tok-str">'high'</span>,
+        tool_choice: <span class="tok-str">'auto'</span>,
+        stream: <span class="tok-kw">false</span>,
+        tools,
+      }
+
+      <span class="tok-kw">return</span> <span class="tok-fn">runLoop</span>(context, { model, maxTurns, logger })
+    },
+  }
+}
+
+<span class="tok-com">// 一次性调用：每次都是全新会话，保留这个入口让现有调用方不用改</span>
+<span class="tok-kw">export async function</span> <span class="tok-fn">run</span>(userMessage: <span class="tok-kw">string</span>, options: AgentOptions): Promise&lt;<span class="tok-kw">string</span>&gt; {
+  <span class="tok-kw">return</span> <span class="tok-fn">createSession</span>(options).<span class="tok-fn">send</span>(userMessage)
+}
+
+<span class="tok-kw">async function</span> <span class="tok-fn">runLoop</span>(
+  context: ChatCompletionCreateParamsNonStreaming,
+  options: LoopOptions,
+): Promise&lt;<span class="tok-kw">string</span>&gt; {
+  <span class="tok-kw">const</span> { model, maxTurns, logger } = options
+  <span class="tok-kw">let</span> turn = <span class="tok-num">0</span>
+
+  logger.<span class="tok-fn">setup</span>(context)
+
+  <span class="tok-com">// agent loop</span>
+  <span class="tok-kw">while</span> (turn &lt; maxTurns) {
+    <span class="tok-kw">try</span> {
+      <span class="tok-kw">const</span> completion = <span class="tok-kw">await</span> model.<span class="tok-fn">create</span>(context)
+
+      <span class="tok-kw">const</span> { message, finish_reason } = completion.choices[<span class="tok-num">0</span>]
+      context.messages.<span class="tok-fn">push</span>(message)
+
+      <span class="tok-kw">const</span> toolCalls = message.tool_calls || []
+
+      <span class="tok-com">// 判据只建在「模型这一轮有没有要求我干活」上。</span>
+      <span class="tok-com">// finish_reason 的取值域由服务器决定，穷举不完；它只用于报告停止原因。</span>
+      <span class="tok-kw">if</span> (toolCalls.length === <span class="tok-num">0</span>) {
+        logger.<span class="tok-fn">finish</span>(finish_reason)
+        <span class="tok-kw">return</span> message.content ?? <span class="tok-str">''</span>
+      }
+
+      <span class="tok-com">// 有工具调用时执行工具，并把每个结果都回传成 tool 消息</span>
+      <span class="tok-kw">for</span> (<span class="tok-kw">const</span> toolCall <span class="tok-kw">of</span> toolCalls) {
+        logger.<span class="tok-fn">tool</span>(toolCall)
+        <span class="tok-kw">const</span> result = <span class="tok-kw">await</span> <span class="tok-fn">executeTool</span>(toolCall)
+        <span class="tok-kw">const</span> toolMessage: ChatCompletionToolMessageParam = {
+          role: <span class="tok-str">'tool'</span>,
+          content: result.ok ? result.content : <span class="tok-str">`Error executing tool: ${result.error.message}`</span>,
+          tool_call_id: toolCall.id,
+        }
+        context.messages.<span class="tok-fn">push</span>(toolMessage)
+      }
+
+      logger.<span class="tok-fn">assistant</span>(message)
+    }
+    <span class="tok-kw">catch</span> (error) {
+      logger.<span class="tok-fn">error</span>(error <span class="tok-kw">as</span> Error)
+      <span class="tok-kw">throw</span> error
+    }
+    turn++
+  }
+
+  logger.<span class="tok-fn">error</span>(<span class="tok-str">'Max turns reached'</span>)
+  <span class="tok-kw">return</span> <span class="tok-str">''</span>
+}</code></pre>
+</div>
+
+<h3>改动与理由</h3>
+
+<table>
+  <thead>
+    <tr><th>改动</th><th>为什么</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>messages</code> 移进 <code>createSession()</code> 的闭包</td>
+      <td>状态活得比单次请求久，但只属于这个 session</td>
+    </tr>
+    <tr>
+      <td><code>send()</code> 先 <code>push</code> user 消息，再构造 <code>context</code></td>
+      <td>「追加」是多轮对话的最小动作；漏掉它，模型就看不到这一问</td>
+    </tr>
+    <tr>
+      <td><code>context.messages</code> 直接引用同一个数组</td>
+      <td>循环里 push 的 assistant / tool 消息，下一轮 <code>send()</code> 立刻能看到</td>
+    </tr>
+    <tr>
+      <td>抽出 <code>runLoop()</code></td>
+      <td>循环逻辑与会话状态解耦，测试可以只测循环，也可以只测历史</td>
+    </tr>
+    <tr>
+      <td><code>run()</code> 变成一次性包装</td>
+      <td>旧的调用方式和旧测试不用改；语义仍然是「一问一答」</td>
+    </tr>
+    <tr>
+      <td><code>getMessages()</code> 返回 <code>readonly</code></td>
+      <td>类型层面阻止外部直接 <code>push</code>；运行时仍是同一个数组，靠约定</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout callout--warn">
+  <span class="callout__label">一个容易被忽略的顺序</span>
+  <p><code>context.messages.push(message)</code> 发生在<strong>判断停止之前</strong>。这不是巧合：assistant 的最后一句回答也是对话的一部分，必须写回历史，否则第二轮提问时模型看不到「上一轮自己回答了什么」。把 <code>push</code> 挪到 <code>if (toolCalls.length === 0)</code> 之后，本课的「连续两问」测试会立刻变红。</p>
+</div>
+
+<h2><span class="num">7</span>动手 ②：让 <code>index.ts</code> 真的连续问两句</h2>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/index.ts</div>
+<pre><code><span class="tok-kw">import</span> { createSession } <span class="tok-kw">from</span> <span class="tok-str">'./agent'</span>
+<span class="tok-kw">import</span> { deepseek } <span class="tok-kw">from</span> <span class="tok-str">'./model'</span>
+
+<span class="tok-kw">const</span> session = <span class="tok-fn">createSession</span>({ model: deepseek, maxTurns: <span class="tok-num">5</span> })
+
+<span class="tok-kw">async function</span> <span class="tok-fn">main</span>() {
+  console.<span class="tok-fn">warn</span>(<span class="tok-str">'A:'</span>, <span class="tok-kw">await</span> session.<span class="tok-fn">send</span>(<span class="tok-str">'请计算 5 + 3'</span>))
+  <span class="tok-com">// 第二次提问没有重复给出 5 + 3，模型只能从历史里知道「刚才的结果」</span>
+  console.<span class="tok-fn">warn</span>(<span class="tok-str">'B:'</span>, <span class="tok-kw">await</span> session.<span class="tok-fn">send</span>(<span class="tok-str">'把刚才的结果乘以 2'</span>))
+}
+
+<span class="tok-fn">main</span>().<span class="tok-fn">catch</span>(console.error)</code></pre>
+</div>
+
+<p>跑 <code>pnpm start</code> 时留意两件事：</p>
+
+<ol style="padding-left:1.3em">
+  <li>第二次请求的日志里，<code>messages</code> 应该已经包含第一轮的 user 和 assistant。</li>
+  <li>模型第二次的回答，应该建立在第一轮结果上。如果它反问「什么结果？」，说明历史没接上。</li>
+</ol>
+
+<h2><span class="num">8</span>动手 ③：写 4 个 session 测试</h2>
+
+<p>在 <code>agent.test.ts</code> 里追加一个 <code>describe('session')</code>。先补上 <code>createSession</code> 的导入：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/agent.test.ts（导入部分）</div>
+<pre><code><span class="tok-kw">import</span> { createSession, run } <span class="tok-kw">from</span> <span class="tok-str">'./agent'</span></code></pre>
+</div>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/agent.test.ts（追加）</div>
+<pre><code><span class="tok-fn">describe</span>(<span class="tok-str">'session'</span>, () =&gt; {
+  <span class="tok-fn">it</span>(<span class="tok-str">'连续两问：第二轮请求包含第一轮的完整历史'</span>, <span class="tok-kw">async</span> () =&gt; {
+    <span class="tok-kw">const</span> model = <span class="tok-fn">createFakeModel</span>([
+      <span class="tok-fn">reply</span>(<span class="tok-str">'8'</span>, <span class="tok-str">'stop'</span>),
+      <span class="tok-fn">reply</span>(<span class="tok-str">'16'</span>, <span class="tok-str">'stop'</span>),
+    ])
+    <span class="tok-kw">const</span> session = <span class="tok-fn">createSession</span>({ model })
+
+    <span class="tok-kw">const</span> first = <span class="tok-kw">await</span> session.<span class="tok-fn">send</span>(<span class="tok-str">'5 + 3 等于几'</span>)
+    <span class="tok-kw">const</span> second = <span class="tok-kw">await</span> session.<span class="tok-fn">send</span>(<span class="tok-str">'再乘以 2'</span>)
+
+    <span class="tok-fn">expect</span>(first).<span class="tok-fn">toBe</span>(<span class="tok-str">'8'</span>)
+    <span class="tok-fn">expect</span>(second).<span class="tok-fn">toBe</span>(<span class="tok-str">'16'</span>)
+    <span class="tok-fn">expect</span>(model.calls).<span class="tok-fn">toHaveLength</span>(<span class="tok-num">2</span>)
+
+    <span class="tok-com">// 第二轮请求发出去时，第一轮的 user 和 assistant 都必须在历史里</span>
+    <span class="tok-fn">expect</span>(model.calls[<span class="tok-num">1</span>].messages).<span class="tok-fn">toEqual</span>([
+      { role: <span class="tok-str">'user'</span>, content: <span class="tok-str">'5 + 3 等于几'</span> },
+      { role: <span class="tok-str">'assistant'</span>, content: <span class="tok-str">'8'</span>, refusal: <span class="tok-kw">null</span> },
+      { role: <span class="tok-str">'user'</span>, content: <span class="tok-str">'再乘以 2'</span> },
+    ])
+  })
+
+  <span class="tok-fn">it</span>(<span class="tok-str">'第一轮有工具调用：第二轮提问时协议历史仍然完整'</span>, <span class="tok-kw">async</span> () =&gt; {
+    <span class="tok-kw">const</span> model = <span class="tok-fn">createFakeModel</span>([
+      <span class="tok-fn">toolCall</span>(<span class="tok-str">'calculator'</span>, <span class="tok-str">'{"operation":"multiply","a":5,"b":3}'</span>),
+      <span class="tok-fn">reply</span>(<span class="tok-str">'15'</span>, <span class="tok-str">'stop'</span>),
+      <span class="tok-fn">reply</span>(<span class="tok-str">'30'</span>, <span class="tok-str">'stop'</span>),
+    ])
+    <span class="tok-kw">const</span> session = <span class="tok-fn">createSession</span>({ model })
+
+    <span class="tok-kw">await</span> session.<span class="tok-fn">send</span>(<span class="tok-str">'5 乘以 3'</span>)
+    <span class="tok-kw">await</span> session.<span class="tok-fn">send</span>(<span class="tok-str">'再乘以 2'</span>)
+
+    <span class="tok-com">// 第三次请求：第一轮的 user / assistant(tool_calls) / tool / assistant 全部保留</span>
+    <span class="tok-kw">const</span> history = model.calls[<span class="tok-num">2</span>].messages
+    <span class="tok-fn">expect</span>(history.<span class="tok-fn">map</span>(message =&gt; message.role)).<span class="tok-fn">toEqual</span>([
+      <span class="tok-str">'user'</span>,
+      <span class="tok-str">'assistant'</span>,
+      <span class="tok-str">'tool'</span>,
+      <span class="tok-str">'assistant'</span>,
+      <span class="tok-str">'user'</span>,
+    ])
+
+    <span class="tok-kw">const</span> toolMessage = history[<span class="tok-num">2</span>] <span class="tok-kw">as</span> ChatCompletionToolMessageParam
+    <span class="tok-fn">expect</span>(toolMessage.tool_call_id).<span class="tok-fn">toBe</span>(<span class="tok-str">'call_abc'</span>)
+    <span class="tok-fn">expect</span>(toolMessage.content).<span class="tok-fn">toBe</span>(<span class="tok-str">'15'</span>)
+  })
+
+  <span class="tok-fn">it</span>(<span class="tok-str">'两个 session 互不污染'</span>, <span class="tok-kw">async</span> () =&gt; {
+    <span class="tok-kw">const</span> model = <span class="tok-fn">createFakeModel</span>([
+      <span class="tok-fn">reply</span>(<span class="tok-str">'A'</span>, <span class="tok-str">'stop'</span>),
+      <span class="tok-fn">reply</span>(<span class="tok-str">'B'</span>, <span class="tok-str">'stop'</span>),
+    ])
+    <span class="tok-kw">const</span> alice = <span class="tok-fn">createSession</span>({ model })
+    <span class="tok-kw">const</span> bob = <span class="tok-fn">createSession</span>({ model })
+
+    <span class="tok-kw">await</span> alice.<span class="tok-fn">send</span>(<span class="tok-str">'问题 A'</span>)
+    <span class="tok-kw">await</span> bob.<span class="tok-fn">send</span>(<span class="tok-str">'问题 B'</span>)
+
+    <span class="tok-com">// 如果 messages 被放到模块级，bob 的第一轮请求会看到 alice 的历史</span>
+    <span class="tok-fn">expect</span>(model.calls[<span class="tok-num">1</span>].messages).<span class="tok-fn">toEqual</span>([{ role: <span class="tok-str">'user'</span>, content: <span class="tok-str">'问题 B'</span> }])
+
+    <span class="tok-fn">expect</span>(alice.<span class="tok-fn">getMessages</span>()).<span class="tok-fn">toHaveLength</span>(<span class="tok-num">2</span>)
+    <span class="tok-fn">expect</span>(bob.<span class="tok-fn">getMessages</span>()).<span class="tok-fn">toHaveLength</span>(<span class="tok-num">2</span>)
+  })
+
+  <span class="tok-fn">it</span>(<span class="tok-str">'空消息：不调用模型，也不写入历史'</span>, <span class="tok-kw">async</span> () =&gt; {
+    <span class="tok-kw">const</span> model = <span class="tok-fn">createFakeModel</span>([])
+    <span class="tok-kw">const</span> session = <span class="tok-fn">createSession</span>({ model })
+
+    <span class="tok-kw">const</span> answer = <span class="tok-kw">await</span> session.<span class="tok-fn">send</span>(<span class="tok-str">''</span>)
+
+    <span class="tok-fn">expect</span>(answer).<span class="tok-fn">toBe</span>(<span class="tok-str">''</span>)
+    <span class="tok-fn">expect</span>(model.calls).<span class="tok-fn">toHaveLength</span>(<span class="tok-num">0</span>)
+    <span class="tok-fn">expect</span>(session.<span class="tok-fn">getMessages</span>()).<span class="tok-fn">toHaveLength</span>(<span class="tok-num">0</span>)
+  })
+})</code></pre>
+</div>
+
+<h3>每个测试在守什么</h3>
+
+<table>
+  <thead>
+    <tr><th>测试</th><th>它守的规则</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>连续两问</td>
+      <td>历史会累积；assistant 的回答也必须写回；第二轮请求的消息顺序是 user → assistant → user</td>
+    </tr>
+    <tr>
+      <td>工具轮后继续问</td>
+      <td>多轮不会破坏第 1 课的协议不变式：<span class="role role--tool">tool</span> 消息和 <code>tool_call_id</code> 仍然完整</td>
+    </tr>
+    <tr>
+      <td>两个 session 互不污染</td>
+      <td>状态属于 session，不属于模块；这是「多用户共享历史」bug 的回归测试</td>
+    </tr>
+    <tr>
+      <td>空消息</td>
+      <td>守卫发生在写历史之前；空输入不会污染下一轮请求</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>注意这里同时用了两种断言来源：</p>
+
+<ul style="padding-left:1.3em">
+  <li><code>model.calls[n].messages</code>：<strong>模型实际看到的历史</strong>，这是真正的协议输入；</li>
+  <li><code>session.getMessages()</code>：<strong>会话当前的状态</strong>，用来确认历史没有多写或漏写。</li>
+</ul>
+
+<p>两者都要看。只看最终答案，和一个错误的协议历史也可能碰巧得到正确答案；只看 <code>getMessages()</code>，又可能漏掉「历史写对了但没发出去」的问题。</p>
+
+<h2><span class="num">9</span>跑起来，再做三个破坏性实验</h2>
+
+<div class="codeblock">
+  <div class="codeblock__title">终端</div>
+<pre><code>pnpm exec vitest run
+pnpm exec tsc --noEmit
+pnpm lint</code></pre>
+</div>
+
+<p>预期：<strong>10 passed</strong>。第 3 课的 6 个 + 本课的 4 个。测试输出里仍然会有 <code>Model:</code> / <code>Tool:</code> / <code>Finish reason:</code> 日志，那是 <code>logger</code> 打的，正常。</p>
+
+<p>下面三个实验都不联网。每改一处，<strong>先预测哪些测试会红</strong>，再跑。</p>
+
+<div class="recall">
+  <span class="recall__label">实验 A：漏掉 user 消息</span>
+  <p>把 <code>send()</code> 里的这一行删掉：</p>
+  <div class="codeblock"><pre><code>messages.<span class="tok-fn">push</span>({ role: <span class="tok-str">'user'</span>, content: userMessage })</code></pre></div>
+  <p>预测：哪些测试会红？第二次请求的 <code>messages</code> 会变成什么？</p>
+  <details>
+    <summary>展开</summary>
+    <p>不止两个：「连续两问」「第一轮有工具调用」，以及第 3 课里断言首轮请求历史的「模型直接回答」「一次工具调用」等，一共 <strong>7/10 个测试会红</strong>。第一次请求的 <code>messages</code> 是空的；模型回答后，assistant 消息被写进历史；第二次请求于是变成 <span class="role role--assistant">assistant</span> → <span class="role role--user">user</span>，少了最前面的 user。真实 API 可能接受这种历史，也可能报错——但<strong>本地断言在 0.1 秒内就抓到了</strong>，不用等一次网络请求。</p>
+  </details>
+</div>
+
+<div class="recall">
+  <span class="recall__label">实验 B：把状态放到模块级</span>
+  <p>在 <code>agent.ts</code> 顶层声明 <code>const messages = []</code>，然后让 <code>createSession()</code> 里的 <code>messages</code> 指向它（或者直接删掉里面的声明）。</p>
+  <p>预测：哪个测试最能说明问题？为什么其他测试也会被牵连？</p>
+  <details>
+    <summary>展开</summary>
+    <p>「两个 session 互不污染」会红：bob 的第一次请求里会出现 alice 的 user/assistant 消息。更糟的是，<strong>测试文件里的其他用例也会共享同一份历史</strong>——前面测试留下的消息会漏进后面的用例。我实测这一改会让 7/10 个测试变红。</p>
+    <p>这正是第 2 课那条教训的第二次出现：<strong>可变状态放在模块级，等于把所有调用方焊在同一份记忆上。</strong></p>
+  </details>
+</div>
+
+<div class="recall">
+  <span class="recall__label">实验 C：每次 send 新建数组</span>
+  <p>在 <code>send()</code> 里声明一个新的 <code>const messages = []</code>，遮住外层那个。预测：会发生什么？</p>
+  <details>
+    <summary>展开</summary>
+    <p>每个 session 变成「只有当前这一问」：第二次请求看不到第一轮的问答；<code>getMessages()</code> 读到的仍是外层那个始终为空的数组。我实测 <strong>3 个 session 测试全红</strong>（包括「两个 session 互不污染」——它同时断言了 <code>getMessages()</code> 的长度），第 3 课的 6 个 agent 测试仍然通过，因为每次 <code>run()</code> 本来就只发一轮。</p>
+    <p>结论：<strong>「有状态」不等于「状态活得够久」，也不等于「状态只属于一个会话」。</strong>三个条件缺一不可。</p>
+  </details>
+</div>
+
+<div class="callout callout--why">
+  <span class="callout__label">状态的三条规矩</span>
+  <ol style="margin:.4em 0 0;padding-left:1.3em">
+    <li><strong>每个会话一份</strong>：不能放模块级。</li>
+    <li><strong>追加，不覆盖</strong>：新一轮的 user 消息要跟在旧历史后面。</li>
+    <li><strong>写入口唯一</strong>：只通过 <code>send()</code> 和 loop 写入，外部拿到的只是只读视图。</li>
+  </ol>
+</div>
+
+<h2><span class="num">10</span>检查理解</h2>
+
+<p>合上代码，凭记忆回答。</p>
+
+<div class="quiz" data-quiz>
+  <p class="quiz__question">
+    <span class="quiz__index">检查 1 / 3</span>
+    第二次调用 Chat Completions API 时，模型为什么能「记得」第一轮的问答？
+  </p>
+  <div class="quiz__options">
+    <button class="quiz__option" data-hint="API 是无状态的；服务器不会替你保存这段对话。">因为服务器按 session id 保存了对话</button>
+    <button class="quiz__option" data-correct>因为客户端把第一轮的 user 和 assistant 消息一起放进了第二次请求的 <code>messages</code></button>
+    <button class="quiz__option" data-hint="同一个 <code>context</code> 对象不会被自动复用；关键是历史数组里的内容被重新发送。">因为第二次请求复用了同一个 JavaScript 对象</button>
+    <button class="quiz__option" data-hint="模型参数在一次请求内固定，不会跨请求记忆。">因为模型在内部缓存了上一次的输入</button>
+  </div>
+  <div class="quiz__explain hidden">
+    Chat Completions 是无状态接口：每次请求都是一次独立计算。所谓「记忆」，是客户端把完整历史重新发过去。<strong>历史数组就是会话。</strong>
+  </div>
+  <div class="quiz__feedback"></div>
+</div>
+
+<div class="quiz" data-quiz>
+  <p class="quiz__question">
+    <span class="quiz__index">检查 2 / 3</span>
+    为什么 <code>messages</code> 必须放在 <code>createSession()</code> 里，而不是模块顶层？
+  </p>
+  <div class="quiz__options">
+    <button class="quiz__option" data-hint="放模块级反而更「省事」，但会把所有调用方绑在一起。">因为模块级变量性能更差</button>
+    <button class="quiz__option" data-correct>因为模块级状态会被所有 session 共享，用户之间、测试之间会互相污染</button>
+    <button class="quiz__option" data-hint="ESLint 不会因为数组位置报错；这是设计问题，不是语法问题。">因为 ESLint 禁止模块级可变数组</button>
+    <button class="quiz__option" data-hint="闭包和模块级都能被访问；区别在于是「谁的」状态。">因为闭包里的变量无法被 <code>getMessages()</code> 读取</button>
+  </div>
+  <div class="quiz__explain hidden">
+    状态的所有权决定了隔离边界。模块级数组活得太久、管得太宽；闭包里的数组恰好是「一个 session 一份」。第 2 课的死循环 bug、本课的串味 bug，本质都是把可变状态放错了位置。
+  </div>
+  <div class="quiz__feedback"></div>
+</div>
+
+<div class="quiz" data-quiz>
+  <p class="quiz__question">
+    <span class="quiz__index">检查 3 / 3</span>
+    下面哪条断言最能发现「第二轮请求没有带上第一轮历史」？
+  </p>
+  <div class="quiz__options">
+    <button class="quiz__option" data-hint="最终答案可能碰巧正确；而且它不告诉你历史缺了什么。">断言第二次 <code>send()</code> 的返回值</button>
+    <button class="quiz__option" data-correct>断言 <code>model.calls[1].messages</code> 的角色顺序和内容：user → assistant → user</button>
+    <button class="quiz__option" data-hint="请求次数对上，不代表每次请求里的历史对。">断言 <code>model.calls</code> 的长度是 2</button>
+    <button class="quiz__option" data-hint="没抛异常只说明没崩，不能说明模型看到了正确的上下文。">断言 <code>run()</code> 没有抛异常</button>
+  </div>
+  <div class="quiz__explain hidden">
+    真正要守的是<strong>发给模型的那份历史</strong>。角色顺序、内容是历史是否累积的直接证据；最终答案、请求次数、是否抛异常都太粗，可能在一个错误的历史上也成立。
+  </div>
+  <div class="quiz__feedback"></div>
+</div>
+
+<p class="quiz__score" data-quiz-score></p>
+
+<h2><span class="num">11</span>勾选与下一步</h2>
+
+<h3>回 ROADMAP 勾选</h3>
+
+<ul class="checklist">
+  <li>阶段 1 · 用日志或测试确认完整执行顺序（第 3 课已完成，可以勾了）</li>
+  <li>阶段 2 · 多轮对话：历史消息如何累积，哪些消息需要保留</li>
+  <li>阶段 2 建议实验 · 模拟工具失败、连续工具调用和模型直接回答（工具失败与直接回答已由第 3 课测试覆盖；连续工具调用可留作实验）</li>
+</ul>
+
+<h3>下一课：上下文窗口与历史裁剪</h3>
+
+<p>现在历史只增不减。每次 <code>send()</code> 都把<strong>从第一句到现在的全部消息</strong>重新发给模型，这会带来三个可测量的问题：</p>
+
+<ul style="padding-left:1.3em">
+  <li><strong>成本</strong>：历史越长，输入 token 越多，每次请求越贵；</li>
+  <li><strong>延迟</strong>：输入越长，首 token 延迟越高；</li>
+  <li><strong>上限</strong>：超过上下文窗口，请求直接失败。</li>
+</ul>
+
+<p>下一课会先<strong>测量</strong>一次对话的 token 增长，再实现一个最简单的裁剪策略（例如保留最近 N 轮，或保留 system + 最近消息），并用测试确认：裁剪之后协议仍然完整，不会留下悬空的 <span class="role role--tool">tool</span> 消息。</p>
+
+<div class="callout callout--warn">
+  <span class="callout__label">本课不处理的两件事</span>
+  <p><strong>并发</strong>：同一个 session 同时发两条消息，会让历史交错。真实应用需要一个队列或锁，那是后续话题。</p>
+  <p style="margin-top:.5em"><strong>持久化</strong>：现在历史只在内存里，进程退出就没了。保存/恢复会话属于阶段 4 的「会话管理」，不是这一课。</p>
+</div>
+
+<div class="callout callout--source">
+  <span class="callout__label">本课的事实边界</span>
+  <p><strong>我在本机临时副本实测过的：</strong>课件里的 <code>agent.ts</code> / <code>model.ts</code> / <code>index.ts</code> / <code>agent.test.ts</code> 通过 <code>tsc --noEmit</code> 和 ESLint；10 个测试全绿，耗时约 0.19 秒；在 <code>DEEPSEEK_API_KEY</code> / <code>OPENAI_API_KEY</code> 都 unset、且目录里没有 <code>.env</code> 的情况下同样全绿（前提是用了第 4 节的懒加载）；实验 B 把 <code>messages</code> 放到模块级后，实测 7/10 个测试变红。</p>
+  <p style="margin-top:.6em"><strong>没有实测的：</strong>我没有用你的 key 向真实 DeepSeek API 发过请求。所以 <code>index.ts</code> 里「第二问能正确理解上一轮结果」是基于协议结构的判断，真实模型是否稳定利用历史，需要你跑一次才知道。</p>
+</div>
+
+<div class="callout callout--source">
+  <span class="callout__label">参考资料</span>
+  <p><strong>必读</strong>：<a href="https://api-docs.deepseek.com/guides/multi_round_chat/">DeepSeek — Multi-round Conversation</a>。重点看官方示例里 <code>messages</code> 是如何在每轮之间追加的。</p>
+  <p style="margin-top:.7em"><strong>接着读</strong>：<a href="https://vitest.dev/guide/">Vitest — Guide</a>。这一课用到的 <code>describe</code> / <code>it</code> / <code>expect</code> 都在里面；下一课做 token 测量时还会用到它的 <code>skip</code> 和 <code>only</code>。</p>
+  <p style="margin-top:.7em"><strong>提前看</strong>：<a href="https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents">Effective context engineering for AI agents</a>，对应下一课的「上下文窗口」。</p>
+</div>
+
+</main>
+
+<footer class="lesson-footer">
+  <p><strong>一个建议：</strong>先别急着跑真模型。把 10 个测试跑绿，再手动做一遍实验 B——看着「两个 session 互不污染」变红，你会对「状态属于谁」这件事记得比读十遍定义更牢。</p>
+  <ul class="lesson-nav">
+    <li><a href="0003-injectable-model-and-tests.html">第 3 课 · 把模型变成可替换的零件</a></li>
+    <li><a href="0002-loop-guardrails.html">第 2 课 · 给循环装上刹车与兜底</a></li>
+    <li><a href="0001-tool-call-roundtrip.html">第 1 课 · 工具调用的完整往返</a></li>
+    <li><a href="../reference/agent-loop.html">速查 · Agent Loop 骨架</a></li>
+    <li><a href="../../ROADMAP.md">总路线图</a></li>
+  </ul>
+</footer>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

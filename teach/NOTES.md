@@ -6,10 +6,11 @@
 - 每节课 **30–60 分钟**，必须包含一个明确、可验证的小胜利。宁可短。
 - 代码注释用中文，注释解释「为什么」而非复述代码。
 - 编程基础：会写代码但经验较浅（TypeScript/Node）。不预设 async/await 细节、类型体操、Node 运行时知识 —— 用到时现场补一小段。
+- **测试框架：用户选择 vitest**（第 3 课动手时实际安装），没有采用课件推荐的 `node:test`。后续测试示例直接用 vitest 的 `describe` / `it` / `expect`，不要再劝他换回 `node:test`；`pnpm test` 是 watch 模式，一次性运行用 `pnpm exec vitest run`。
 
 ## 工作区约定
 
-- **仓库已有 commit 历史**（2026-10-18 确认）：此前「没有 commit」的记录已过时。当前最新三个提交为 `8aae94c`（依赖/工具链）、`df33410`（第 2 课功能：logger、除零错误、MAX_TURNS）、`3317c87`（ESLint 格式化）。`.gitignore` 覆盖 `.env` / `node_modules` / `.DS_Store`，工作区干净。**修改 `mini-agent/` 前仍先确认工作区干净、有回滚点；不要直接覆盖用户写好的代码。**
+- **仓库已有 commit 历史**（2026-10-22 更新）：最新为 `6c28525`（第 3 课：可注入模型 + 6 个测试），此前为 `f46e514`（第 3 课课件）、`3317c87`（ESLint 格式化）、`df33410`（第 2 课功能）、`8aae94c`（依赖/工具链）。`.gitignore` 覆盖 `.env` / `node_modules` / `.DS_Store`，工作区干净。**修改 `mini-agent/` 前仍先确认工作区干净、有回滚点；不要直接覆盖用户写好的代码。**
 - 总路线图：[`../ROADMAP.md`](../../ROADMAP.md)。每节课要明确说明它对应路线图的哪个阶段/哪个 checkbox，学完后提醒用户去勾选。
 - `../notes/` 是用户自己的笔记区（用自己的话总结），`../labs/` 放单点实验。课程产物放 `teach/lessons/`。
 - **不要替用户改 `mini-agent/` 的代码**，除非他明确要求。他用一节课的时间就独立写出了 agent loop，动手能力比自评的「经验较浅」要强；课件给完整代码、他自己敲，是当前有效的模式。
@@ -33,16 +34,20 @@
 - OpenAI 文档主域已迁移：`platform.openai.com` → `developers.openai.com`。两者都有 Cloudflare 反爬，本环境**无法抓取 OpenAI 文档正文**（WebFetch 全部被拦）。**DeepSeek 文档站 `api-docs.deepseek.com` 可以用 `curl` 拿到完整正文**（WebFetch 会被 "unable to verify domain" 拦住，但 `curl -sL` 正常返回 HTML）—— 需要核对协议细节时走 curl。
 - Pi（badlogic/pi-mono）核心 agent loop 仅约 5 个文件：`packages/agent/src/agent-loop.ts`。
 - **第 3 课备课时实测（2026-10-18）**：本机 Node `v26.11.1`、`tsx v4.23.13`，`tsx --test src/*.test.ts` 可以直接跑 `node:test` 的 TypeScript 测试，**无需新增依赖**。无 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` 时，`new OpenAI()` 在构造时即抛 `Missing credentials`；因此测试要能跑，必须把 client 改成懒加载。`structuredClone` 遇到对象里的函数（`calculator.execute`）会抛 `DataCloneError`，fake model 记录请求时只能克隆 `messages`。
-- **第 3 课代码已在临时副本验证**：`tsc --noEmit` 与 ESLint 均通过；6 个测试全绿（约 0.26s），且两个 key 都 unset 时同样全绿。**未对真实 DeepSeek API 发请求。** 用户现有 `agent.ts` 仍保留 `finish_reason` 白名单判停，第 3 课会换成 `toolCalls.length === 0`。
+- **第 3 课代码已在临时副本验证**：`tsc --noEmit` 与 ESLint 均通过；6 个测试全绿（约 0.26s），且两个 key 都 unset 时同样全绿。**未对真实 DeepSeek API 发请求。**
+- **第 3 课实际落地（2026-10-22）**：用户选择 vitest（不是 `node:test`），自己写了 `model.ts` 和 `agent.test.ts` 的前两个测试；助手补完剩余 4 个测试。经用户确认，停止判据已从 `finish_reason` 白名单改为 `toolCalls.length === 0`，maxTurns 出口返回 `''`。6 个测试全绿，commit `6c28525`。**`model.ts` 仍是 eager client**（第 4 课第 4 节补懒加载）。用户未报告第 3 课三个破坏性实验的结果。
+- **第 4 课备课时实测（2026-10-22）**：会话版 `agent.ts`（`createSession` + `runLoop`）在临时副本中通过 `tsc --noEmit` 与 ESLint；10 个测试全绿（约 0.19s）；在无 `.env`、`DEEPSEEK_API_KEY` / `OPENAI_API_KEY` 都 unset 时同样全绿（前提是 `model.ts` 用懒加载 client）。破坏性实验：把 `messages` 放到模块级后 7/10 个测试变红；删除 user push 同样 7/10 变红；在 `send()` 内新建数组会让 3 个 session 测试全红（agent 测试仍通过）。**未对真实 DeepSeek API 发请求。**
 
 ## 课程进度
 
 - **第 1 课**（`lessons/0001-tool-call-roundtrip.html`）：工具调用的完整往返，无循环。用户的 `notes/tool-call.md` 显示三个协议要点已内化。
 - **第 2 课**（`lessons/0002-loop-guardrails.html`）：停止条件 + 错误处理 + MAX_STEPS 兜底，以他自己的 loop 为教材做体检。新增速查表 `reference/agent-loop.html`。**用户尚未报告四个破坏性实验的结果**；已按用户要求直接进入第 3 课。
-- **第 3 课**（`lessons/0003-injectable-model-and-tests.html`）：依赖注入（`ChatModel` 窄接口 + 懒加载 client）、`node:test` + fake model、6 个不依赖真实模型的测试。对应阶段 1 最后一项与阶段 2「测试策略」。**待用户跑通测试并反馈**。
+- **第 3 课**（`lessons/0003-injectable-model-and-tests.html`）：依赖注入（`ChatModel` 窄接口 + 懒加载 client）、fake model、6 个不依赖真实模型的测试。对应阶段 1 最后一项与阶段 2「测试策略」。**已完成（2026-10-22）**：用户改用 vitest，6 个测试全绿并提交 `6c28525`；未做第 8 节三个破坏性实验。
+- **第 4 课**（`lessons/0004-multi-turn-session.html`）：会话状态（`createSession` / `runLoop`）、历史累积、4 个 session 测试、`model.ts` 懒加载补丁。对应阶段 2「多轮对话」。**待用户跑通并反馈。**
 
 ## 待办 / 悬而未决
 
 - **尚未确认用户是否愿意加入社区**（LINUX DO / r/AI_Agents 等）。这是 RESOURCES.md 里 Wisdom 一节唯一空缺的原因。后续课程温和地提一次，若拒绝则记入 RESOURCES.md。
-- 用户**是否真的跑过 `pnpm start`** 仍未证实。第 1 课三个破坏性实验与第 2 课四个实验是否做过，均未知。2026-10-18 用户直接要求「开始下一课」，因此第 3 课已交付；后续仍应优先询问实验/测试反馈，再决定是否继续加难度。
+- 用户**是否真的跑过 `pnpm start`** 仍未证实。第 1 课三个破坏性实验、第 2 课四个实验、第 3 课三个实验是否做过，均未知。2026-10-18 与 2026-10-22 用户都直接要求「开始下一课」，因此第 3、4 课已连续交付；后续仍应优先询问实验/测试反馈，再决定是否继续加难度。
+- 第 4 课的真实 API 演示（`pnpm start` 连续两问）未验证；用户若反馈「第二问没利用上一轮结果」，优先检查历史是否真的发给了模型。
 - 未验证的预测（第 2 课里已明确标注为预测）：悬空 tool_call 导致 HTTP 400；`max_tokens: 1` 是否稳定产生 `finish_reason: 'length'`；模型面对工具失败/垃圾返回值时的实际反应。

@@ -681,7 +681,7 @@ pnpm test</code></pre></div>
   <li>阶段 2 建议实验 · 模拟工具失败、连续工具调用和模型直接回答</li>
 </ul>
 
-<p>最后一条里的「连续工具调用」在实验 B/C 里补上；「工具失败」在实验 A 里补上。都跑过再勾。</p>
+<p>最后一条里的「连续工具调用」由第 6 节的 maxTurns 测试覆盖（模型连续三轮请求工具）；「工具失败」由实验 A 和坏 JSON 测试覆盖。都跑过再勾。</p>
 
 <h3>下一课：多轮对话</h3>
 
@@ -712,6 +712,7 @@ pnpm test</code></pre></div>
 <footer class="lesson-footer">
   <p><strong>一个建议：</strong>先把 6 个测试原样跑通，再去做实验 C。看着自己亲手拆掉一行代码、测试在 0.3 毫秒内变红——那一刻你才会真正相信这套东西的价值。</p>
   <ul class="lesson-nav">
+    <li><a href="0004-multi-turn-session.html">第 4 课 · 让 Agent 记住上一句话</a></li>
     <li><a href="0002-loop-guardrails.html">第 2 课 · 给循环装上刹车与兜底</a></li>
     <li><a href="0001-tool-call-roundtrip.html">第 1 课 · 工具调用的完整往返</a></li>
     <li><a href="../reference/agent-loop.html">速查 · Agent Loop 骨架</a></li>
