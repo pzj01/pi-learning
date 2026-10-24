@@ -1,23 +1,40 @@
 import type {
   ChatCompletionCreateParamsNonStreaming,
+  ChatCompletionMessageParam,
   DeepseekChatCompletion,
   DeepseekChoice,
 } from 'openai/resources/chat/completions'
 import process from 'node:process'
 import { OpenAI } from 'openai'
+import { tools } from './tool'
 import 'dotenv/config'
 
-const openaiClient = new OpenAI({
-  apiKey: process.env.DEEPSEEK_API_KEY,
-  baseURL: process.env.DEEPSEEK_API_BASE,
-})
+let client: OpenAI | null = null
 
-export interface ChatModel {
-  create: (params: ChatCompletionCreateParamsNonStreaming) => Promise<DeepseekChatCompletion>
+function getClient() {
+  client ??= new OpenAI({
+    apiKey: process.env.DEEPSEEK_API_KEY,
+    baseURL: process.env.DEEPSEEK_API_BASE,
+  })
+  return client
+}
+
+export interface ChatModel extends Omit<ChatCompletionCreateParamsNonStreaming, 'messages'> {
+  completion: (messages: ChatCompletionMessageParam[]) => Promise<DeepseekChatCompletion>
 }
 
 export const deepseek: ChatModel = {
-  create: async params => openaiClient.chat.completions.create(params),
+  model: 'deepseek-flash',
+  reasoning_effort: 'high',
+  tool_choice: 'auto',
+  stream: false,
+  tools,
+  completion(messages) {
+    return getClient().chat.completions.create({
+      messages,
+      ...this,
+    })
+  },
 }
 
 export interface FakeModel extends ChatModel {
@@ -29,9 +46,14 @@ export function createFakeModel(responses: DeepseekChatCompletion[]): FakeModel 
   const calls: ChatCompletionCreateParamsNonStreaming[] = []
   return {
     calls,
-    create: async (params: ChatCompletionCreateParamsNonStreaming) => {
+    model: 'fake-123',
+    reasoning_effort: 'high',
+    tool_choice: 'auto',
+    stream: false,
+    tools,
+    async completion(messages: ChatCompletionMessageParam[]) {
       // 只克隆 messages：params.tools 里带着 execute 函数，structuredClone 整个对象会抛 DataCloneError
-      calls.push({ ...params, messages: structuredClone(params.messages) })
+      calls.push({ ...this, messages: structuredClone(messages) })
       const response = responses.shift()
       if (!response)
         throw new Error('fake model 没有更多响应了')

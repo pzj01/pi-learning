@@ -2,9 +2,18 @@ import type {
   ChatCompletionToolMessageParam,
   DeepseekChoice,
 } from 'openai/resources/chat/completions'
+import type { SessionContext } from './session'
 import { describe, expect, it } from 'vitest'
-import { run } from './agent'
+import { runAgent } from './agent'
 import { createFakeModel, reply, toolCall } from './model'
+
+// 直接构造会话上下文，绕开 createSession，只测 agent loop 本身
+function makeContext(userMessage: string): SessionContext {
+  return {
+    id: 'test-session',
+    history: [{ role: 'user', content: userMessage }],
+  }
+}
 
 describe('agent', () => {
   it('模型直接回答：一次请求后停止', async () => {
@@ -12,7 +21,7 @@ describe('agent', () => {
       reply('hello', 'stop'),
     ])
 
-    const answer = await run('hello', { model })
+    const answer = await runAgent(makeContext('hello'), { model })
 
     expect(answer).toBe('hello')
     expect(model.calls).toHaveLength(1)
@@ -25,7 +34,7 @@ describe('agent', () => {
       reply('5', 'stop'),
     ])
 
-    const answer = await run('2 + 3 等于几', { model })
+    const answer = await runAgent(makeContext('2 + 3 等于几'), { model })
 
     expect(answer).toBe('5')
     expect(model.calls).toHaveLength(2)
@@ -47,7 +56,7 @@ describe('agent', () => {
       reply('我没有天气工具', 'stop'),
     ])
 
-    const answer = await run('明天北京天气', { model })
+    const answer = await runAgent(makeContext('明天北京天气'), { model })
 
     expect(answer).toBe('我没有天气工具')
 
@@ -66,7 +75,7 @@ describe('agent', () => {
       reply('参数格式不对，我再试一次', 'stop'),
     ])
 
-    const answer = await run('算一下', { model })
+    const answer = await runAgent(makeContext('算一下'), { model })
 
     expect(answer).toBe('参数格式不对，我再试一次')
 
@@ -83,10 +92,19 @@ describe('agent', () => {
       alwaysCallsTool(),
     ])
 
-    const answer = await run('一直算', { model, maxTurns: 3 })
+    const answer = await runAgent(makeContext('一直算'), { model, maxTurns: 3 })
 
     expect(model.calls).toHaveLength(3)
     expect(answer).toBe('')
+  })
+
+  it('历史为空：直接返回，不请求模型', async () => {
+    const model = createFakeModel([])
+
+    const answer = await runAgent({ id: 'empty', history: [] }, { model })
+
+    expect(answer).toBe('')
+    expect(model.calls).toHaveLength(0)
   })
 
   it('没见过的 finish_reason 且没有工具调用：按停止处理', async () => {
@@ -95,7 +113,7 @@ describe('agent', () => {
       reply('', 'something_new' as DeepseekChoice['finish_reason']),
     ])
 
-    const answer = await run('说点什么', { model })
+    const answer = await runAgent(makeContext('说点什么'), { model })
 
     expect(model.calls).toHaveLength(1)
     expect(answer).toBe('')

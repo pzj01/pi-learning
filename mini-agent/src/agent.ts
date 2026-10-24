@@ -1,57 +1,46 @@
 import type {
-  ChatCompletionCreateParamsNonStreaming,
   ChatCompletionToolMessageParam,
 } from 'openai/resources/chat/completions'
 import type { Logger } from './log'
 import type { ChatModel } from './model'
+import type { SessionContext } from './session'
 import defaultLogger from './log'
-import { executeTool, tools } from './tool'
+import { executeTool } from './tool'
 
-interface AgentOptions {
+export interface AgentOptions {
   model: ChatModel
   maxTurns?: number
   logger?: Logger
 }
 
-export async function run(userMessage: string, options: AgentOptions): Promise<string> {
+export async function runAgent(context: SessionContext, options: AgentOptions): Promise<string> {
+  const { history } = context
   const {
     model,
     maxTurns = 5,
     logger = defaultLogger,
   } = options
 
-  if (userMessage.length === 0) {
-    logger.error(new Error('User message is empty'))
+  if (context.history.length === 0) {
+    logger.error(new Error('No history found'))
     return ''
-  }
-
-  const context: ChatCompletionCreateParamsNonStreaming = {
-    // 上下文消息列表，包含用户输入和助手的回复
-    messages: [
-      {
-        role: 'user',
-        content: userMessage,
-      },
-    ],
-    model: 'deepseek-flash',
-    reasoning_effort: 'high',
-    tool_choice: 'auto',
-    stream: false,
-    tools,
   }
 
   // 记录当前对话是第几轮
   let turn = 0
 
-  logger.setup(context)
+  logger.setup({
+    messages: history,
+    ...model,
+  })
 
   // agent loop
   while (turn < maxTurns) {
     try {
-      const completion = await model.create(context)
+      const completion = await model.completion(history)
 
       const { message, finish_reason } = completion.choices[0]
-      context.messages.push(message)
+      history.push(message)
 
       const toolCalls = message.tool_calls || []
 
@@ -59,7 +48,7 @@ export async function run(userMessage: string, options: AgentOptions): Promise<s
       // finish_reason 的取值域由服务器决定，穷举不完；它只用于报告停止原因，不决定是否停止。
       if (toolCalls.length === 0) {
         logger.finish(finish_reason)
-        return message.content ?? ''
+        return message.content ?? '无内容'
       }
 
       // 有工具调用时执行工具，并把每个结果都回传成 tool 消息，保证每个 tool_call_id 的账是平的
@@ -77,7 +66,7 @@ export async function run(userMessage: string, options: AgentOptions): Promise<s
         else {
           message.content = `Error executing tool: ${result.error.message}`
         }
-        context.messages.push(message)
+        history.push(message)
       }
 
       logger.assistant(message)
