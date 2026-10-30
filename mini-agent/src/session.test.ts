@@ -1,4 +1,5 @@
 import type { ChatCompletionToolMessageParam } from 'openai/resources/chat/completions'
+import type { Terminal } from './terminal'
 import { describe, expect, it } from 'vitest'
 import { createFakeModel, reply, toolCall } from './model'
 import { createSession } from './session'
@@ -80,5 +81,41 @@ describe('session', () => {
     expect(answer).toBe('')
     expect(model.calls).toHaveLength(0)
     expect(session.getHistory()).toHaveLength(0)
+  })
+
+  it('把用户消息和最终回答交给渲染器', async () => {
+    const calls: string[] = []
+    const terminal: Terminal = {
+      banner: () => {},
+      prompt: () => '❯ ',
+      notice: () => {},
+      user: message => calls.push(`user:${message.content}`),
+      assistant: message => calls.push(`assistant:${message.content}`),
+      tool: () => {},
+      toolResult: () => {},
+      finish: () => {},
+      error: () => {},
+    }
+    const model = createFakeModel([reply('8', 'stop')])
+    const session = createSession({ model, terminal })
+
+    await session.send('5 + 3')
+
+    expect(calls).toEqual(['user:5 + 3', 'assistant:8'])
+  })
+
+  it('clear 后历史为空，下一次提问不再携带旧上下文', async () => {
+    const model = createFakeModel([
+      reply('8', 'stop'),
+      reply('9', 'stop'),
+    ])
+    const session = createSession({ model })
+
+    await session.send('5 + 3')
+    session.clear()
+    await session.send('4 + 5')
+
+    expect(session.getHistory()).toHaveLength(2)
+    expect(model.calls[1].messages).toEqual([{ role: 'user', content: '4 + 5' }])
   })
 })

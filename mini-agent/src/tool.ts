@@ -69,7 +69,7 @@ export function getTool(toolCall: ChatCompletionMessageFunctionToolCall) {
   return tools.find(tool => tool.function.name === toolCall.function.name)
 }
 
-type ToolExecutionResult = {
+export type ToolExecutionResult = {
   ok: true
   content: string
 } | {

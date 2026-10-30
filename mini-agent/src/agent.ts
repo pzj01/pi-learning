@@ -1,16 +1,15 @@
 import type {
   ChatCompletionToolMessageParam,
 } from 'openai/resources/chat/completions'
-import type { Logger } from './log'
 import type { ChatModel } from './model'
 import type { SessionContext } from './session'
-import defaultLogger from './log'
+import type { Terminal } from './terminal'
 import { executeTool } from './tool'
 
 export interface AgentOptions {
   model: ChatModel
   maxTurns?: number
-  logger?: Logger
+  terminal?: Terminal
 }
 
 export async function runAgent(context: SessionContext, options: AgentOptions): Promise<string> {
@@ -18,21 +17,16 @@ export async function runAgent(context: SessionContext, options: AgentOptions): 
   const {
     model,
     maxTurns = 5,
-    logger = defaultLogger,
+    terminal,
   } = options
 
   if (context.history.length === 0) {
-    logger.error(new Error('No history found'))
+    terminal?.error(new Error('No history found'))
     return ''
   }
 
   // 记录当前对话是第几轮
   let turn = 0
-
-  logger.setup({
-    messages: history,
-    ...model,
-  })
 
   // agent loop
   while (turn < maxTurns) {
@@ -47,37 +41,41 @@ export async function runAgent(context: SessionContext, options: AgentOptions): 
       // 判据只建在「模型这一轮有没有要求我干活」上。
       // finish_reason 的取值域由服务器决定，穷举不完；它只用于报告停止原因，不决定是否停止。
       if (toolCalls.length === 0) {
-        logger.finish(finish_reason)
+        terminal?.assistant(message)
+        terminal?.finish(finish_reason)
         return message.content ?? '无内容'
       }
 
       // 有工具调用时执行工具，并把每个结果都回传成 tool 消息，保证每个 tool_call_id 的账是平的
       for (const toolCall of toolCalls) {
-        logger.tool(toolCall)
+        terminal?.tool(toolCall)
         const result = await executeTool(toolCall)
-        const message: ChatCompletionToolMessageParam = {
+
+        const toolMessage: ChatCompletionToolMessageParam = {
           role: 'tool',
           content: '',
           tool_call_id: toolCall.id,
         }
+
         if (result.ok) {
-          message.content = result.content
+          toolMessage.content = result.content
         }
         else {
-          message.content = `Error executing tool: ${result.error.message}`
+          toolMessage.content = `Error executing tool: ${result.error.message}`
         }
-        history.push(message)
-      }
 
-      logger.assistant(message)
+        terminal?.toolResult(toolMessage)
+        history.push(toolMessage)
+      }
     }
     catch (error) {
-      logger.error(error as Error)
+      // 抛出的值不一定是 Error；terminal.error 接受 Error | string
+      terminal?.error(error instanceof Error ? error : String(error))
       throw error
     }
     turn++
   }
 
-  logger.error('Max turns reached')
+  terminal?.error('Max turns reached')
   return ''
 }

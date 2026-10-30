@@ -30,9 +30,11 @@ export const deepseek: ChatModel = {
   stream: false,
   tools,
   completion(messages) {
+    // 剔除 completion 自身，避免把函数字段一起展开进请求参数
+    const { completion: _completion, ...params } = this
     return getClient().chat.completions.create({
       messages,
-      ...this,
+      ...params,
     })
   },
 }
