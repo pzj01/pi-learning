@@ -6,6 +6,7 @@ import type { SessionContext } from './session'
 import { describe, expect, it } from 'vitest'
 import { runAgent } from './agent'
 import { createFakeModel, reply, toolCall } from './model'
+import { calculator } from './tool'
 
 // 直接构造会话上下文，绕开 createSession，只测 agent loop 本身
 function makeContext(userMessage: string): SessionContext {
@@ -21,7 +22,7 @@ describe('agent', () => {
       reply('hello', 'stop'),
     ])
 
-    const answer = await runAgent(makeContext('hello'), { model })
+    const answer = await runAgent(makeContext('hello'), { model, tools: [calculator] })
 
     expect(answer).toBe('hello')
     expect(model.calls).toHaveLength(1)
@@ -34,7 +35,7 @@ describe('agent', () => {
       reply('5', 'stop'),
     ])
 
-    const answer = await runAgent(makeContext('2 + 3 等于几'), { model })
+    const answer = await runAgent(makeContext('2 + 3 等于几'), { model, tools: [calculator] })
 
     expect(answer).toBe('5')
     expect(model.calls).toHaveLength(2)
@@ -56,7 +57,7 @@ describe('agent', () => {
       reply('我没有天气工具', 'stop'),
     ])
 
-    const answer = await runAgent(makeContext('明天北京天气'), { model })
+    const answer = await runAgent(makeContext('明天北京天气'), { model, tools: [calculator] })
 
     expect(answer).toBe('我没有天气工具')
 
@@ -75,7 +76,7 @@ describe('agent', () => {
       reply('参数格式不对，我再试一次', 'stop'),
     ])
 
-    const answer = await runAgent(makeContext('算一下'), { model })
+    const answer = await runAgent(makeContext('算一下'), { model, tools: [calculator] })
 
     expect(answer).toBe('参数格式不对，我再试一次')
 
@@ -92,7 +93,7 @@ describe('agent', () => {
       alwaysCallsTool(),
     ])
 
-    const answer = await runAgent(makeContext('一直算'), { model, maxTurns: 3 })
+    const answer = await runAgent(makeContext('一直算'), { model, tools: [calculator], maxTurns: 3 })
 
     expect(model.calls).toHaveLength(3)
     expect(answer).toBe('')
@@ -101,7 +102,7 @@ describe('agent', () => {
   it('历史为空：直接返回，不请求模型', async () => {
     const model = createFakeModel([])
 
-    const answer = await runAgent({ id: 'empty', history: [] }, { model })
+    const answer = await runAgent({ id: 'empty', history: [] }, { model, tools: [calculator] })
 
     expect(answer).toBe('')
     expect(model.calls).toHaveLength(0)
@@ -113,7 +114,7 @@ describe('agent', () => {
       reply('', 'something_new' as DeepseekChoice['finish_reason']),
     ])
 
-    const answer = await runAgent(makeContext('说点什么'), { model })
+    const answer = await runAgent(makeContext('说点什么'), { model, tools: [calculator] })
 
     expect(model.calls).toHaveLength(1)
     expect(answer).toBe('')

@@ -5,7 +5,8 @@ import { runAgent } from './agent'
 export interface SessionContext {
   id: string
   /**
-   * 对话历史消息
+   * 对话历史消息，是会话状态的唯一数据源。
+   * 发送给模型前会由 trimHistory() 生成裁剪后的视图，这里始终保留完整记录。
    */
   history: ChatCompletionMessageParam[]
 }
@@ -29,7 +30,7 @@ export function createSession(options: AgentOptions): Session {
   async function send(userMessage: string) {
     // 先 trim 再判断：只含空白的消息同样没有语义，却会污染历史并白白请求一次模型
     const content = userMessage.trim()
-    if (content === '') {
+    if (!content) {
       options.terminal?.error(new Error('User message is empty'))
       return ''
     }

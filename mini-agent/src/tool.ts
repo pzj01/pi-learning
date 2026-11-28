@@ -4,9 +4,15 @@ import type {
   ChatCompletionTool,
 } from 'openai/resources/chat/completions'
 
-interface Executable<T, R> {
+export interface Executable<T = any, R = any> {
   execute: (params: T) => Promise<R>
 }
+
+/**
+ * 同时可被模型识别（ChatCompletionTool）和本地执行（Executable）的工具。
+ * 数组里允许不同参数类型，所以 execute 的参数 / 返回值在这里放宽为 any。
+ */
+export type ToolDefinition = ChatCompletionTool & Executable
 
 interface CalculatorParams {
   operation: 'add' | 'subtract' | 'multiply' | 'divide'
@@ -59,14 +65,16 @@ export const calculator: ChatCompletionTool & Executable<CalculatorParams, numbe
   },
 }
 
-export const tools = [calculator]
-
 export function isFunctionToolCall(toolCall: ChatCompletionMessageToolCall): toolCall is ChatCompletionMessageFunctionToolCall {
   return toolCall.type === 'function'
 }
 
-export function getTool(toolCall: ChatCompletionMessageFunctionToolCall) {
-  return tools.find(tool => tool.function.name === toolCall.function.name)
+export function getTool(tools: ToolDefinition[], toolCall: ChatCompletionMessageToolCall) {
+  if (toolCall.type === 'function') {
+    return tools.find(tool => tool.type === 'function' && tool.function.name === toolCall.function.name)
+  }
+
+  return tools.find(tool => tool.type === 'custom' && tool.custom.name === toolCall.custom.name)
 }
 
 export type ToolExecutionResult = {
@@ -77,20 +85,13 @@ export type ToolExecutionResult = {
   error: Error
 }
 
-export async function executeTool(toolCall: ChatCompletionMessageToolCall): Promise<ToolExecutionResult> {
-  if (!isFunctionToolCall(toolCall)) {
-    return {
-      ok: false,
-      error: new Error('Invalid tool call'),
-    }
-  }
-
-  const tool = getTool(toolCall)
+export async function executeTool(tools: ToolDefinition[], toolCall: ChatCompletionMessageToolCall): Promise<ToolExecutionResult> {
+  const tool = getTool(tools, toolCall)
 
   if (tool) {
-    let params: any
+    let params = isFunctionToolCall(toolCall) ? toolCall.function.arguments : toolCall.custom.input
     try {
-      params = JSON.parse(toolCall.function.arguments)
+      params = JSON.parse(params)
     }
     catch (error) {
       return {

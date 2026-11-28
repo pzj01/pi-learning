@@ -3,6 +3,7 @@ import type { Terminal } from './terminal'
 import { describe, expect, it } from 'vitest'
 import { createFakeModel, reply, toolCall } from './model'
 import { createSession } from './session'
+import { calculator } from './tool'
 
 describe('session', () => {
   it('连续两问：第二轮请求包含第一轮的完整历史', async () => {
@@ -10,7 +11,7 @@ describe('session', () => {
       reply('8', 'stop'),
       reply('16', 'stop'),
     ])
-    const session = createSession({ model })
+    const session = createSession({ model, tools: [calculator] })
 
     const first = await session.send('5 + 3 等于几')
     const second = await session.send('再乘以 2')
@@ -34,7 +35,7 @@ describe('session', () => {
       reply('15', 'stop'),
       reply('30', 'stop'),
     ])
-    const session = createSession({ model })
+    const session = createSession({ model, tools: [calculator] })
 
     await session.send('5 乘以 3')
     await session.send('再乘以 2')
@@ -59,8 +60,8 @@ describe('session', () => {
       reply('A', 'stop'),
       reply('B', 'stop'),
     ])
-    const alice = createSession({ model })
-    const bob = createSession({ model })
+    const alice = createSession({ model, tools: [calculator] })
+    const bob = createSession({ model, tools: [calculator] })
 
     await alice.send('问题 A')
     await bob.send('问题 B')
@@ -74,7 +75,7 @@ describe('session', () => {
 
   it('空消息：不调用模型，也不写入历史', async () => {
     const model = createFakeModel([])
-    const session = createSession({ model })
+    const session = createSession({ model, tools: [calculator] })
 
     const answer = await session.send('')
 
@@ -97,7 +98,7 @@ describe('session', () => {
       error: () => {},
     }
     const model = createFakeModel([reply('8', 'stop')])
-    const session = createSession({ model, terminal })
+    const session = createSession({ model, tools: [calculator], terminal })
 
     await session.send('5 + 3')
 
@@ -109,7 +110,7 @@ describe('session', () => {
       reply('8', 'stop'),
       reply('9', 'stop'),
     ])
-    const session = createSession({ model })
+    const session = createSession({ model, tools: [calculator] })
 
     await session.send('5 + 3')
     session.clear()
@@ -117,5 +118,21 @@ describe('session', () => {
 
     expect(session.getHistory()).toHaveLength(2)
     expect(model.calls[1].messages).toEqual([{ role: 'user', content: '4 + 5' }])
+  })
+
+  it('超出上下文预算：只裁剪发给模型的 messages，session 历史仍然完整', async () => {
+    const model = createFakeModel([
+      reply('第一答', 'stop'),
+      reply('第二答', 'stop'),
+    ])
+    // 预算 10 只够一条短消息；第二轮请求必须丢掉第一轮
+    const session = createSession({ model, tools: [calculator], maxContextTokens: 10 })
+
+    await session.send('第一问')
+    await session.send('第二问')
+
+    expect(model.calls[1].messages).toEqual([{ role: 'user', content: '第二问' }])
+    // 记录与 prompt 分离：完整历史仍在 session 里
+    expect(session.getHistory()).toHaveLength(4)
   })
 })

@@ -1,6 +1,7 @@
 import process from 'node:process'
 import { createInterface } from 'node:readline/promises'
-import { deepseek } from './model'
+import { readConfig } from './config'
+import { createModel } from './model'
 import { createSession } from './session'
 import { createTerminal } from './terminal'
 
@@ -18,9 +19,14 @@ const terminal = createTerminal({
 })
 
 async function main() {
+  const config = await readConfig()
+  const model = createModel(config.model)
+
   const session = createSession({
-    model: deepseek,
-    maxTurns: 10,
+    model,
+    tools: config.agent.tools,
+    maxTurns: config.agent.maxTurns,
+    maxContextTokens: config.agent.maxContextTokens,
     terminal,
   })
 

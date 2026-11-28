@@ -4,11 +4,16 @@ import type {
 import type { ChatModel } from './model'
 import type { SessionContext } from './session'
 import type { Terminal } from './terminal'
+import type { ToolDefinition } from './tool'
+import { trimHistory } from './context'
 import { executeTool } from './tool'
 
 export interface AgentOptions {
   model: ChatModel
+  tools: ToolDefinition[]
   maxTurns?: number
+  /** 每次请求最多携带的估算 token 数；默认 64k，是成本与延迟预算，不是模型上限 */
+  maxContextTokens?: number
   terminal?: Terminal
 }
 
@@ -17,10 +22,12 @@ export async function runAgent(context: SessionContext, options: AgentOptions): 
   const {
     model,
     maxTurns = 5,
+    maxContextTokens = 64_000,
     terminal,
+    tools,
   } = options
 
-  if (context.history.length === 0) {
+  if (history.length === 0) {
     terminal?.error(new Error('No history found'))
     return ''
   }
@@ -31,7 +38,13 @@ export async function runAgent(context: SessionContext, options: AgentOptions): 
   // agent loop
   while (turn < maxTurns) {
     try {
-      const completion = await model.completion(history)
+      // 裁剪的是「发给模型的历史」，不是 session 自己保存的完整记录。
+      // 放在循环里而不是 send() 中：一次提问内可能多次请求，每轮都会追加新消息。
+      const { messages, removed, estimatedTokens } = trimHistory(history, maxContextTokens)
+      if (removed > 0)
+        terminal?.notice(`上下文超出预算，已省略最早的 ${removed} 条消息（约 ${estimatedTokens} tokens）`)
+
+      const completion = await model.completion(messages, tools)
 
       const { message, finish_reason } = completion.choices[0]
       history.push(message)
@@ -49,7 +62,7 @@ export async function runAgent(context: SessionContext, options: AgentOptions): 
       // 有工具调用时执行工具，并把每个结果都回传成 tool 消息，保证每个 tool_call_id 的账是平的
       for (const toolCall of toolCalls) {
         terminal?.tool(toolCall)
-        const result = await executeTool(toolCall)
+        const result = await executeTool(tools, toolCall)
 
         const toolMessage: ChatCompletionToolMessageParam = {
           role: 'tool',
