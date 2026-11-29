@@ -10,7 +10,7 @@
 
 ## 工作区约定
 
-- **仓库已有 commit 历史**（2026-11-30 更新）：第 5 课文档已提交到分支 `docs/lesson-5-context-window`（`a2af310`），main 仍停在 `8765993`（可运行性修复：第 5 课上下文裁剪 + 配置分层）；此前为 `0b28ee5`（终端渲染器与 REPL）、`6f14212`（第 4 课课件）、`3bb75bb`（多轮会话）、`6c28525`（第 3 课可注入模型 + 测试）。当前 30 个测试全绿。`.gitignore` 覆盖 `.env` / `node_modules` / `.DS_Store`。第 5、6 课文档分别位于 `docs/lesson-5-context-window` 与 `docs/lesson-6-config-management` 分支，均未合回 main；`ROADMAP.md` 的阶段 2 复选框由用户手动勾选，已随第 6 课文档提交。**修改 `mini-agent/` 前仍先确认有回滚点；不要直接覆盖用户写好的代码。**
+- **仓库已有 commit 历史**（2026-11-30 更新）：main 已合入第 5、6 课文档与阶段 2 勾选。关键提交：`b742abb`（阶段 2 勾选）、`fd6ea23`（第 6 课文档）、`a2af310`（第 5 课文档）、`8765993`（可运行性修复：上下文裁剪 + 配置分层）、`0b28ee5`（终端渲染器与 REPL）、`6f14212`（第 4 课课件）、`3bb75bb`（多轮会话）、`6c28525`（第 3 课可注入模型 + 测试）。当前 30 个测试全绿。`.gitignore` 覆盖 `.env` / `node_modules` / `.DS_Store`；`main` 领先 `origin/main`，尚未 push。`docs/lesson-5-context-window`、`docs/lesson-6-config-management`、`ls`、`fix/mini-agent-architecture` 均已完全合并，可安全删除。**修改 `mini-agent/` 前仍先确认有回滚点；不要直接覆盖用户写好的代码。**
 - 总路线图：[`../ROADMAP.md`](../../ROADMAP.md)。每节课要明确说明它对应路线图的哪个阶段/哪个 checkbox，学完后提醒用户去勾选。
 - `../notes/` 是用户自己的笔记区（用自己的话总结），`../labs/` 放单点实验。课程产物放 `teach/lessons/`。
 - **不要替用户改 `mini-agent/` 的代码**，除非他明确要求。他用一节课的时间就独立写出了 agent loop，动手能力比自评的「经验较浅」要强；课件给完整代码、他自己敲，是当前有效的模式。
@@ -56,5 +56,5 @@
 - 用户**是否真的跑过 `pnpm start`** 仍未证实。第 1–6 课的破坏性实验是否做过，均未知。2026-10-18、2026-10-22、2026-11-02、2026-11-30 用户都直接要求「开始下一课」，因此第 3–6 课已连续交付；后续仍应优先询问实验/测试反馈，再决定是否继续加难度。
 - 第 4 课的真实 API 演示（连续两问）与第 5 课的 token 估算校准均未验证；用户若报告真实 `usage.prompt_tokens`，可把「估算 vs 实际」做成一个小实验。
 - 未验证的预测（第 2 课里已明确标注为预测）：悬空 tool_call 导致 HTTP 400；`max_tokens: 1` 是否稳定产生 `finish_reason: 'length'`；模型面对工具失败/垃圾返回值时的实际反应。
-- 阶段 2 的核心机制已全部有代码与测试（多轮对话、工具状态、错误处理、停止条件、上下文窗口、配置管理、测试策略），但 ROADMAP 的勾选仍应由用户自检后完成。下一课进入**阶段 3：Pi 源码追踪**——先 clone `badlogic/pi-mono` 并记录 commit，从 `packages/agent/src/agent-loop.ts` 的入口与循环开始，对照用户的 `runAgent()`；课件尚未备课。
-- 第 5、6 课文档分别提交在分支 `docs/lesson-5-context-window`（`a2af310`）与 `docs/lesson-6-config-management`，均未合回 main。`ROADMAP.md` 的阶段 2 复选框由用户自己勾选，已随第 6 课文档提交。
+- 阶段 2 的核心机制已全部有代码与测试（多轮对话、工具状态、错误处理、停止条件、上下文窗口、配置管理、测试策略）；用户已自行勾选 ROADMAP 的阶段 2 核心项。下一课进入**阶段 3：Pi 源码追踪**——先 clone `badlogic/pi-mono` 并记录 commit，从 `packages/agent/src/agent-loop.ts` 的入口与循环开始，对照用户的 `runAgent()`；课件尚未备课。
+- 第 5、6 课文档与阶段 2 勾选已合回 main；`docs/lesson-5-context-window`、`docs/lesson-6-config-management`、`ls`、`fix/mini-agent-architecture` 均已完全合并，可安全删除。

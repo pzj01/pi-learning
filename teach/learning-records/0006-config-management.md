@@ -4,7 +4,7 @@
 
 ## 用户当前的实际状态
 
-- 第 5、6 课文档分别提交在分支 `docs/lesson-5-context-window`（commit `a2af310`）与 `docs/lesson-6-config-management`，尚未合回 main。
+- 第 5、6 课文档与阶段 2 勾选已合回 main；相关文档分支已完全合并。
 - 2026-11-29 的 commit `8765993`（`fix(mini-agent): restore runnable architecture with layered config`）把第 5 课的 `context.ts` / `context.test.ts` 并入了主分支，同时**提前实现了原本属于第 6 课的配置管理**：
   - `src/config.ts`：`ModelParams` / `ModelConfig` / `AgentConfig` / `MiniAgentConfig`、`defineConfig`、`readConfig`、`validateConfig`；
   - `mini-agent.config.ts`：从环境变量取 key / baseURL，集中模型参数与 agent 策略；
@@ -47,4 +47,4 @@
 - 阶段 2 的七项机制都已有代码与测试；课件只提醒用户按 ROADMAP 规则自检后勾选，**没有替用户勾选**。
 - 下一课进入阶段 3：Pi 源码追踪。要求先 clone `badlogic/pi-mono`、记录 commit，从 `packages/agent/src/agent-loop.ts` 的入口与循环开始，对照用户的 `runAgent()`。
 - 用户持续跳过手动实验，后续继续把实验压缩成测试里的确定性场景；课件中的手动实验保留为选做。
-- 第 5、6 课文档分别提交在 `docs/lesson-5-context-window`（`a2af310`）与 `docs/lesson-6-config-management`，均未合回 main。`ROADMAP.md` 的阶段 2 复选框由用户自己勾选，已随第 6 课文档提交。
+- 第 5、6 课文档与阶段 2 勾选已合回 main；相关分支均已完全合并，可安全删除。
