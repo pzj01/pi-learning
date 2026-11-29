@@ -1,0 +1,837 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 5 课 · 历史越来越长，然后呢？</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<header class="lesson-header">
+  <p class="lesson-header__eyebrow">AI Agent 开发 · 第 5 课</p>
+  <h1>历史越来越长，然后呢？</h1>
+  <p class="lesson-header__lead">
+    第 4 课的 <code>session.history</code> 只增不减：每一次 <code>send()</code> 都把从第一句到现在的
+    全部消息重新发给模型。这一课先算清楚「长」的代价，再写一个只裁剪 <strong>prompt</strong>、
+    不动 <strong>会话记录</strong> 的预算器，并用 9 个测试守住两条底线：
+    只丢完整的轮次，工具调用永远不悬空。
+  </p>
+  <p class="lesson-header__meta">
+    <span>⏱ 约 55 分钟</span>
+    <span>🎯 ROADMAP 阶段 2「上下文窗口：历史过长时会产生什么问题」</span>
+    <span>🔧 新增 <code>context.ts</code> / <code>context.test.ts</code>，改 <code>agent.ts</code> / <code>index.ts</code></span>
+  </p>
+</header>
+
+<main>
+
+<h2><span class="num">1</span>这一课要赢下什么</h2>
+
+<p>上一课结束时，你的 Agent 已经能连续聊天了。但它有个很朴素的行为：<strong>你说过的每一句话，它永远都会重新发一遍。</strong>十轮对话没问题，一百轮呢？一千轮呢？</p>
+
+<p>这一课不解决「记得更多」，而是解决「记得太多」。具体来说，你要写出一个函数：给定完整历史和 token 预算，挑出<strong>这次请求要带哪些消息</strong>。</p>
+
+<div class="callout callout--try">
+  <span class="callout__label">本节课的小胜利</span>
+  <p><strong>当历史超出预算时，只把最新的完整轮次发给模型；会话记录本身一条不丢。</strong>具体来说：</p>
+  <ol style="margin:.6em 0 0;padding-left:1.3em">
+    <li>预算不够时，从最旧的一轮开始整轮丢弃，而不是东拼西凑地留几条；</li>
+    <li>工具调用轮次是原子的：<span class="role role--assistant">assistant(tool_calls)</span> 和对应的 <span class="role role--tool">tool</span> 消息要么都留，要么都丢；</li>
+    <li>至少保留最新一轮——连当前问题都发不出去，裁剪就失去意义；</li>
+    <li>开头的 <span class="role role--system">system</span> 消息永远保留；</li>
+    <li><code>session.getHistory()</code> 仍然是完整历史，被裁的只是这一次请求的 <code>messages</code>。</li>
+  </ol>
+  <p style="margin-top:.6em">加上已有测试，一共 <strong>30 个测试全绿</strong>，仍然不联网。</p>
+</div>
+
+<h2><span class="num">2</span>先算一笔账：长历史贵在哪</h2>
+
+<p>Chat Completions 是<strong>无状态</strong>的（第 4 课已经确认过）。这意味着第 n 轮请求要重发前 n−1 轮的全部内容。如果每轮大约 200 token，那么前 100 轮累计发送的输入是：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">100 轮对话的累计输入</div>
+<pre><code>200 × (1 + 2 + … + 100)
+= 200 × 5050
+= 1,010,000 tokens</code></pre>
+</div>
+
+<p>注意这不是线性增长，是<strong>平方级</strong>的：对话轮数翻倍，累计输入大约变成四倍。代价体现在三个地方：</p>
+
+<table>
+  <thead>
+    <tr><th>代价</th><th>表现</th><th>本课能解决吗</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>费用</strong></td>
+      <td>输入 token 越多，账单越高</td>
+      <td>能，减少每次发送的消息</td>
+    </tr>
+    <tr>
+      <td><strong>延迟</strong></td>
+      <td>输入越长，首 token 通常越慢</td>
+      <td>能，但受网络与模型负载影响</td>
+    </tr>
+    <tr>
+      <td><strong>上限</strong></td>
+      <td>超过上下文窗口后，请求直接失败</td>
+      <td>能，提前把请求压在预算内</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout callout--source">
+  <span class="callout__label">官方文档核对（2026-11-02 查证）</span>
+  <p><strong>deepseek-flash</strong>：上下文长度 <strong>1M tokens</strong>，最大输出 384K；输入价格（cache miss）非高峰 $0.15 / 1M tokens，高峰 $0.3 / 1M。</p>
+  <p style="margin-top:.5em"><strong>token 与字符的粗略比例</strong>：1 个英文字符 ≈ 0.3 token，1 个汉字 ≈ 0.6 token；官方同时说明「实际以 API 返回的 usage 为准」。</p>
+  <p style="margin-top:.5em">来源：<a href="https://api-docs.deepseek.com/quick_start/pricing">Models &amp; Pricing</a>、<a href="https://api-docs.deepseek.com/quick_start/token_usage">Token &amp; Token Usage</a>。</p>
+</div>
+
+<div class="callout callout--why">
+  <span class="callout__label">1M 的窗口，为什么还要裁剪</span>
+  <p>1M 是<strong>模型允许的上限</strong>，不是你该用的目标。一个 20 万 token 的请求也许不会报错，但你为一段早就无关的旧对话付了钱、等了更久，还可能让模型被无关信息干扰。</p>
+  <p style="margin-top:.6em">所以本课把 <code>maxContextTokens</code> 默认设成 <strong>64k</strong>：它是<strong>产品预算</strong>，不是模型能力。这个数字以后可以调，重要的是「有一个明确的预算，并且每次请求都遵守它」。</p>
+  <p style="margin-top:.6em">另外，重复的历史前缀通常能命中 DeepSeek 的 <strong>cache</strong>，实际费用远低于 cache miss。但缓存不会让 token 变少：窗口占用、延迟和「模型看到哪些消息」都还是按完整请求算。</p>
+</div>
+
+<h2><span class="num">3</span>历史 ≠ 上下文：一个关键的所有权决定</h2>
+
+<p>动手之前，先做一个设计选择。裁剪有两种做法：</p>
+
+<table>
+  <thead>
+    <tr><th>做法</th><th>行为</th><th>代价</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>原地裁剪</strong></td>
+      <td>直接从 <code>history</code> 里删掉旧消息</td>
+      <td>省内存，但记录永久丢失；<code>getHistory()</code>、持久化、以后做摘要都没得用了</td>
+    </tr>
+    <tr>
+      <td><strong>只裁剪 prompt</strong></td>
+      <td>保留完整 <code>history</code>，每次请求生成一份「要发出去的消息」</td>
+      <td>多一次数组拷贝；但记录完整，策略随时可改</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>这一课选第二种。理由不是「拷贝便宜」，而是<strong>两个东西本来就不同</strong>：</p>
+
+<ul style="padding-left:1.3em">
+  <li><strong>会话历史</strong>是记录：用户说了什么、模型回答了什么、工具返回了什么。它是事实，应该完整；</li>
+  <li><strong>上下文</strong>是这一次请求的输入：在预算内挑出最相关的一部分。</li>
+</ul>
+
+<p>把它们混成一个数组，就等于让「这次发多少」永久决定「曾经发生过什么」。以后想加摘要、想换预算、想把会话存到磁盘，都会被这个决定卡住。</p>
+
+<div class="callout callout--why">
+  <span class="callout__label">这一课真正要记住的一句话</span>
+  <p><strong>裁剪的是 prompt，不是记忆。</strong>模型看不到旧消息，不代表你的程序已经忘了它们。</p>
+</div>
+
+<h2><span class="num">4</span>裁剪的单位不是「条」，是「轮」</h2>
+
+<p>最容易写出的实现是「保留最近 N 条消息」。它会在第 1 课就建立起来的协议不变式上翻车。</p>
+
+<p>回忆一下一次工具调用的完整结构：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">一轮「提问 + 工具调用 + 回答」</div>
+<pre><code>user          "5 乘以 3"
+assistant     tool_calls: [{ id: "call_abc", … }]
+tool          tool_call_id: "call_abc", content: "15"
+assistant     "15"</code></pre>
+</div>
+
+<p>如果<b>按条</b>从前面裁，可能刚好把开头的 <span class="role role--user">user</span> 和 <span class="role role--assistant">assistant(tool_calls)</span> 裁掉，留下：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">按条裁剪后可能出现的历史（不合法）</div>
+<pre><code>tool          tool_call_id: "call_abc", content: "15"
+assistant     "15"
+user          "再乘以 2"</code></pre>
+</div>
+
+<p>第一条就是 <span class="role role--tool">tool</span> 消息，但对应的 <code>tool_call_id</code> 已经不在历史里了。第 1 课说过：每个 <code>tool_call_id</code> 的账必须平。这样的请求，真实 API 大概率直接返回 400。</p>
+
+<p>所以裁剪的最小单位是<strong>轮次（turn）</strong>：</p>
+
+<ol class="flow">
+  <li>system（永远保留）</li>
+  <li>第 1 轮：user + assistant + tool + assistant</li>
+  <li>第 2 轮：user + assistant</li>
+  <li>第 3 轮：user + assistant（最新）</li>
+</ol>
+
+<p><strong>轮次的边界就是 user 消息。</strong>从最新一轮往前收，收不下的<strong>整轮</strong>丢掉。这样不可能出现「半个工具调用」。</p>
+
+<div class="callout callout--warn">
+  <span class="callout__label">一个容易忽略的边界</span>
+  <p>如果最新一轮自己就超过预算，怎么办？本课的选择是<strong>仍然保留它</strong>。因为不保留，这次请求就没有任何用户问题可发。它可能仍然超预算、仍然失败——但失败原因会诚实地来自「这一轮太大」，而不是「裁剪器把问题删了」。真正的解法是压缩这一轮（例如截断超长工具结果），那是后续话题。</p>
+</div>
+
+<h2><span class="num">5</span>token 怎么估：预算不需要精确</h2>
+
+<p>裁剪发生在<strong>发请求之前</strong>，那时你还没有 <code>usage</code>。所以只能估。DeepSeek 文档给的比例足够做预算：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">估算公式（第一版）</div>
+<pre><code>每个汉字 × 0.6
+每个其他字符 × 0.3
+每条消息 + 4（role、分隔符等结构开销）</code></pre>
+</div>
+
+<p>三条必须说清楚的限制：</p>
+
+<ul style="padding-left:1.3em">
+  <li><strong>这是估算，不是账单。</strong>真实值看响应的 <code>usage.prompt_tokens</code>；代码、JSON、emoji 的误差会更大。</li>
+  <li><strong>只算消息，不算 tools schema。</strong>每次请求还会带上工具定义，那部分也占 token。所以预算要留余量。</li>
+  <li><strong>宁可高估。</strong>低估的代价是请求超窗口直接失败；高估的代价只是少带几轮旧历史。</li>
+</ul>
+
+<p>这也解释了一个工程习惯：<strong>先做一个可解释的估算器，再用真实 usage 校准它</strong>，而不是一开始就追求精确 tokenizer。你的预算器只需要「大致不越线」，精确计费交给服务端。</p>
+
+<h2><span class="num">6</span>动手 ①：新建 <code>context.ts</code></h2>
+
+<p>在 <code>mini-agent/src/</code> 下新建这个文件。它只做三件事：估算单条消息、估算一组消息、按预算挑出要发送的消息。</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/context.ts（新建）</div>
+<pre><code>import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions'
+
+// 每条消息除了正文，还要带上 role、分隔符等结构信息。
+// 4 token 是经验值，宁可高估：超预算的代价是请求失败，低估的代价只是少带几轮历史。
+const MESSAGE_OVERHEAD_TOKENS = 4
+
+/**
+ * 估算整段历史的 token 数。
+ *
+ * 这是给「发请求之前」用的预算工具，不是精确计数：
+ * 真实值以响应里的 usage.prompt_tokens 为准。误差主要来自代码、JSON、emoji 这类特殊文本。
+ */
+export function estimateTokens(message: ChatCompletionMessageParam): number {
+  const text = messageText(message)
+  let cjk = 0
+  let other = 0
+
+  for (const char of text) {
+    if (isCjk(char))
+      cjk++
+    else
+      other++
+  }
+
+  // DeepSeek 文档的比例：汉字 0.6 token/字，其他字符 0.3 token/字。
+  // 文档同时提醒实际值以 API 返回为准，所以这里只做预算。
+  return MESSAGE_OVERHEAD_TOKENS + Math.ceil(cjk * 0.6 + other * 0.3)
+}
+
+export function estimateMessagesTokens(messages: readonly ChatCompletionMessageParam[]): number {
+  return messages.reduce((sum, message) =&gt; sum + estimateTokens(message), 0)
+}
+
+export interface TrimmedHistory {
+  /** 要发给模型的消息；是一个新数组，不会改动传进来的历史 */
+  messages: ChatCompletionMessageParam[]
+  /** 被省略的消息条数 */
+  removed: number
+  /** 估算的 token 数（只含消息，不含 tools schema 等固定开销） */
+  estimatedTokens: number
+}
+
+/**
+ * 按 token 预算裁剪历史，返回新的 messages 数组，不修改原历史。
+ *
+ * 规则：
+ * 1. 开头的 system / developer 消息永远保留；
+ * 2. 从最新一轮往前保留完整轮次，轮次以 user 消息为边界；
+ * 3. 至少保留最新一轮 —— 连当前问题都发不出去，裁剪就没有意义。
+ *
+ * 只在 user 消息处切分，是为了不拆散 assistant(tool_calls) 和对应的 tool 消息。
+ */
+export function trimHistory(
+  history: readonly ChatCompletionMessageParam[],
+  maxTokens: number,
+): TrimmedHistory {
+  // system / developer 是 agent 的「人格与规则」，丢掉它们等于换了一个 agent
+  let prefixCount = 0
+  while (
+    prefixCount &lt; history.length
+    &amp;&amp; (history[prefixCount].role === 'system' || history[prefixCount].role === 'developer')
+  ) {
+    prefixCount++
+  }
+
+  const turns: ChatCompletionMessageParam[][] = []
+  for (const message of history.slice(prefixCount)) {
+    // 每条 user 消息开启新一轮；同一轮里的 assistant / tool 消息跟着它走
+    if (message.role === 'user' || turns.length === 0)
+      turns.push([])
+    turns[turns.length - 1].push(message)
+  }
+
+  const prefix = history.slice(0, prefixCount)
+  let estimatedTokens = estimateMessagesTokens(prefix)
+  let firstKeptTurn = turns.length
+
+  // 从最新一轮向前收，预算不够就停在轮次边界上
+  for (let index = turns.length - 1; index &gt;= 0; index--) {
+    const turnTokens = estimateMessagesTokens(turns[index])
+    if (firstKeptTurn &lt; turns.length &amp;&amp; estimatedTokens + turnTokens &gt; maxTokens)
+      break
+    estimatedTokens += turnTokens
+    firstKeptTurn = index
+  }
+
+  const messages = [...prefix, ...turns.slice(firstKeptTurn).flat()]
+  return {
+    messages,
+    removed: history.length - messages.length,
+    estimatedTokens,
+  }
+}
+
+/** 抽出消息里会被模型读到的文本：正文、工具名与参数、tool_call_id */
+function messageText(message: ChatCompletionMessageParam): string {
+  const parts = [contentText((message as { content?: unknown }).content)]
+
+  if (message.role === 'assistant' &amp;&amp; message.tool_calls) {
+    for (const toolCall of message.tool_calls) {
+      if (toolCall.type === 'function')
+        parts.push(toolCall.function.name, toolCall.function.arguments)
+    }
+  }
+
+  if (message.role === 'tool')
+    parts.push(message.tool_call_id)
+
+  return parts.join('\n')
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === 'string')
+    return content
+  if (!Array.isArray(content))
+    return ''
+
+  return content
+    .map((part) =&gt; {
+      // 图片、音频等非文本 part 不按字数估算；本课的工具与对话只有文本
+      if (part &amp;&amp; typeof part === 'object' &amp;&amp; 'text' in part &amp;&amp; typeof part.text === 'string')
+        return part.text
+      return ''
+    })
+    .join('')
+}
+
+// 用码点范围判断，避免在源码里放不可见的全角字符。
+// 覆盖 CJK 标点、扩展 A、基本区、兼容汉字和全角字符。
+function isCjk(char: string): boolean {
+  const code = char.codePointAt(0) ?? 0
+  return (
+    (code &gt;= 0x3000 &amp;&amp; code &lt;= 0x303F)
+    || (code &gt;= 0x3400 &amp;&amp; code &lt;= 0x4DBF)
+    || (code &gt;= 0x4E00 &amp;&amp; code &lt;= 0x9FFF)
+    || (code &gt;= 0xF900 &amp;&amp; code &lt;= 0xFAFF)
+    || (code &gt;= 0xFF00 &amp;&amp; code &lt;= 0xFFEF)
+  )
+}</code></pre>
+</div>
+
+<h3>三处值得停下来看的实现</h3>
+
+<table>
+  <thead>
+    <tr><th>位置</th><th>为什么这样写</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>messageText()</code></td>
+      <td>不只数 <code>content</code>：assistant 的工具名、JSON 参数、tool 的 <code>tool_call_id</code> 都会被模型读到，也都占 token</td>
+    </tr>
+    <tr>
+      <td><code>turns</code> 的分组</td>
+      <td>只在 <code>role === 'user'</code> 处开新轮；同一轮里的 assistant / tool 消息跟着走，天然不会被拆散</td>
+    </tr>
+    <tr>
+      <td><code>firstKeptTurn &lt; turns.length</code></td>
+      <td>这个条件只对「已经收了至少一轮」之后生效，保证最新一轮无条件保留</td>
+    </tr>
+    <tr>
+      <td>返回新数组，<code>history</code> 只读</td>
+      <td>函数签名就用 <code>readonly</code> 表达「我不改你的记录」；类型系统先挡一层</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout callout--warn">
+  <span class="callout__label">为什么 system 要单独处理</span>
+  <p><code>turns</code> 是从 system 之后开始切分的，system / developer 前缀被整体复制到结果最前面。如果没有这层处理，开头的 system 会被并进第一轮，然后在裁剪旧轮次时一起丢掉——等于把 agent 的规则删了。当前项目还没有 system prompt，但下一步加配置时就会用到，这里先把它守好。</p>
+</div>
+
+<h2><span class="num">7</span>动手 ②：把裁剪接进 <code>runAgent</code></h2>
+
+<p>改 <code>agent.ts</code> 的三处。第一处是导入和选项：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/agent.ts（节选）</div>
+<pre><code>import { trimHistory } from './context'   // 新增
+import { executeTool } from './tool'
+
+export interface AgentOptions {
+  model: ChatModel
+  maxTurns?: number
+  /** 每次请求最多携带的估算 token 数；默认 64k，是成本与延迟预算，不是模型上限 */
+  maxContextTokens?: number
+  terminal?: Terminal
+}
+
+export async function runAgent(context: SessionContext, options: AgentOptions): Promise&lt;string&gt; {
+  const { history } = context
+  const {
+    model,
+    maxTurns = 5,
+    maxContextTokens = 64_000,   // 新增
+    terminal,
+  } = options</code></pre>
+</div>
+
+<p>第二处在每次请求模型<strong>之前</strong>：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/agent.ts（loop 节选）</div>
+<pre><code>while (turn &lt; maxTurns) {
+  try {
+    // 裁剪的是「发给模型的历史」，不是 session 自己保存的完整记录
+    const { messages, removed, estimatedTokens } = trimHistory(history, maxContextTokens)
+    if (removed &gt; 0)
+      terminal?.notice(`上下文超出预算，已省略最早的 ${removed} 条消息（约 ${estimatedTokens} tokens）`)
+
+    const completion = await model.completion(messages)   // 原来传的是 history
+    // …之后 handler 仍然把 assistant / tool 消息 push 回 history，不受影响</code></pre>
+</div>
+
+<p>第三处是让 <code>index.ts</code> 明确写出预算：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/index.ts（节选）</div>
+<pre><code>const session = createSession({
+  model: deepseek,
+  maxTurns: 10,
+  // 1M 是模型上限，64k 是我们给自己的成本/延迟预算
+  maxContextTokens: 64_000,
+  terminal,
+})</code></pre>
+</div>
+
+<h3>为什么放在循环里，而不是 <code>send()</code> 里</h3>
+
+<p>你可能会想：每次用户提问时裁一次不就够了吗？不够。一次 <code>send()</code> 里，agent loop 可能连续请求模型好几轮，每轮都追加一条 assistant 或 tool 消息。一个返回大段搜索结果的工具，能让历史在一次提问内暴涨。</p>
+
+<p>把裁剪放在<strong>每次 <code>model.completion()</code> 之前</strong>，保证的是更强的不变式：<strong>任何一次发出去的请求都在预算内</strong>（当前轮自身过大的情况除外）。</p>
+
+<div class="callout callout--why">
+  <span class="callout__label">顺序很重要</span>
+  <p><code>trimHistory()</code> 在模型调用前执行，但 <code>history.push(message)</code> 仍然写在完整历史上。于是同一轮循环里：发送的是「裁剪后的视图」，保存的是「完整的记录」。两个数组从此分开，各自负责不同的事。</p>
+</div>
+
+<h2><span class="num">8</span>动手 ③：写 9 个测试</h2>
+
+<p>新建 <code>context.test.ts</code>。前两个测试锁估算行为，后六个锁裁剪规则；再追加一个 session 集成测试：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/context.test.ts（新建）</div>
+<pre><code>import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions'
+import { describe, expect, it } from 'vitest'
+import { estimateMessagesTokens, estimateTokens, trimHistory } from './context'
+
+function threeTurns(): ChatCompletionMessageParam[] {
+  return [
+    { role: 'user', content: '第一问' },
+    { role: 'assistant', content: '第一答' },
+    { role: 'user', content: '第二问' },
+    { role: 'assistant', content: '第二答' },
+    { role: 'user', content: '第三问' },
+    { role: 'assistant', content: '第三答' },
+  ]
+}
+
+describe('context', () =&gt; {
+  it('估算：同样长度，中文比英文更贵', () =&gt; {
+    const chinese = estimateTokens({ role: 'user', content: '你好你好你好' })
+    const english = estimateTokens({ role: 'user', content: 'hellohello' })
+
+    expect(chinese).toBeGreaterThan(english)
+  })
+
+  it('估算：assistant 的工具名与参数也计入', () =&gt; {
+    const short = estimateTokens({
+      role: 'assistant',
+      content: null,
+      tool_calls: [
+        {
+          id: 'call_abc',
+          type: 'function',
+          function: { name: 'calculator', arguments: '{"a":1}' },
+        },
+      ],
+    })
+    const long = estimateTokens({
+      role: 'assistant',
+      content: null,
+      tool_calls: [
+        {
+          id: 'call_abc',
+          type: 'function',
+          function: {
+            name: 'calculator',
+            arguments: '{"operation":"multiply","a":123456,"b":654321}',
+          },
+        },
+      ],
+    })
+
+    expect(long).toBeGreaterThan(short)
+  })
+
+  it('未超预算：原样返回，并且不改动传进来的历史', () =&gt; {
+    const history = threeTurns()
+
+    const result = trimHistory(history, 10_000)
+
+    expect(result.messages).toEqual(history)
+    // 必须是新数组：session 的完整历史不能被裁剪逻辑改写
+    expect(result.messages).not.toBe(history)
+    expect(result.removed).toBe(0)
+    expect(history).toHaveLength(6)
+  })
+
+  it('超预算：从最旧的一轮开始丢弃，只留最新完整轮次', () =&gt; {
+    const history = threeTurns()
+    const lastTurn = history.slice(4)
+
+    const result = trimHistory(history, estimateMessagesTokens(lastTurn))
+
+    expect(result.messages).toEqual(lastTurn)
+    expect(result.removed).toBe(4)
+    expect(result.estimatedTokens).toBe(estimateMessagesTokens(lastTurn))
+    // 原历史仍是 6 条
+    expect(history).toHaveLength(6)
+  })
+
+  it('工具轮次是原子的：不会留下孤立的 tool 消息或悬空的 tool_calls', () =&gt; {
+    const history: ChatCompletionMessageParam[] = [
+      { role: 'user', content: '旧问题' },
+      { role: 'assistant', content: '旧回答' },
+      { role: 'user', content: '算一下' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_abc',
+            type: 'function',
+            function: { name: 'calculator', arguments: '{"a":1,"b":2}' },
+          },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'call_abc', content: '3' },
+      { role: 'assistant', content: '3' },
+      { role: 'user', content: '新问题' },
+      { role: 'assistant', content: '新回答' },
+    ]
+
+    // 预算够两轮：工具轮整轮保留
+    const fits = trimHistory(history, estimateMessagesTokens(history.slice(2)))
+    expect(fits.messages).toEqual(history.slice(2))
+    expect(fits.messages.map(message =&gt; message.role)).toEqual([
+      'user',
+      'assistant',
+      'tool',
+      'assistant',
+      'user',
+      'assistant',
+    ])
+
+    // 预算只够「半个」工具轮：必须整轮丢弃，不能留下悬空的 tool_calls 或 tool 消息
+    const doesNotFit = trimHistory(history, estimateMessagesTokens(history.slice(3)))
+    expect(doesNotFit.messages).toEqual(history.slice(6))
+    expect(doesNotFit.messages.every(message =&gt; message.role !== 'tool')).toBe(true)
+  })
+
+  it('至少保留最新一轮：预算为 0 也不能把当前问题裁掉', () =&gt; {
+    const history = threeTurns()
+
+    const result = trimHistory(history, 0)
+
+    expect(result.messages).toEqual(history.slice(4))
+    expect(result.removed).toBe(4)
+  })
+
+  it('system 消息永远保留，即使预算已经被它用光', () =&gt; {
+    const history: ChatCompletionMessageParam[] = [
+      { role: 'system', content: '你是一个计算器助手' },
+      { role: 'user', content: '第一问' },
+      { role: 'assistant', content: '第一答' },
+      { role: 'user', content: '第二问' },
+      { role: 'assistant', content: '第二答' },
+    ]
+    const lastTurn = history.slice(3)
+    const budget = estimateMessagesTokens([history[0], ...lastTurn])
+
+    const result = trimHistory(history, budget)
+
+    expect(result.messages).toEqual([history[0], ...lastTurn])
+    expect(result.removed).toBe(2)
+  })
+
+  it('空历史：返回空结果', () =&gt; {
+    expect(trimHistory([], 100)).toEqual({
+      messages: [],
+      removed: 0,
+      estimatedTokens: 0,
+    })
+  })
+})</code></pre>
+</div>
+
+<p>再在 <code>session.test.ts</code> 里追加一个集成测试。它证明「裁剪 prompt」和「保留历史」可以同时成立：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/session.test.ts（追加到 describe('session') 内）</div>
+<pre><code>it('超出上下文预算：只裁剪发给模型的 messages，session 历史仍然完整', async () =&gt; {
+  const model = createFakeModel([
+    reply('第一答', 'stop'),
+    reply('第二答', 'stop'),
+  ])
+  // 预算 10 只够一条短消息；第二轮请求必须丢掉第一轮
+  const session = createSession({ model, maxContextTokens: 10 })
+
+  await session.send('第一问')
+  await session.send('第二问')
+
+  expect(model.calls[1].messages).toEqual([{ role: 'user', content: '第二问' }])
+  // 裁剪的是 prompt，不是会话记录
+  expect(session.getHistory()).toHaveLength(4)
+})</code></pre>
+</div>
+
+<h3>每个测试在守什么</h3>
+
+<table>
+  <thead>
+    <tr><th>测试</th><th>它守的规则</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>中文比英文贵</td>
+      <td>估算器至少对字符类型敏感；全按字符数算的实现在这里会露馅</td>
+    </tr>
+    <tr>
+      <td>工具参数计入</td>
+      <td>不能只看 <code>content</code>；工具名与 JSON 参数同样会被模型读到</td>
+    </tr>
+    <tr>
+      <td>未超预算不改历史</td>
+      <td>返回新数组；函数签名是 <code>readonly</code>，行为也必须一致</td>
+    </tr>
+    <tr>
+      <td>超预算只留最新轮</td>
+      <td>从最旧的一轮开始整轮丢；原历史长度不变</td>
+    </tr>
+    <tr>
+      <td>工具轮次是原子的</td>
+      <td>同一份历史给两个预算：放得下时整轮保留，放不下时整轮丢弃，绝不留半个工具调用</td>
+    </tr>
+    <tr>
+      <td>至少保留最新一轮</td>
+      <td>预算为 0 也不能把当前问题裁掉</td>
+    </tr>
+    <tr>
+      <td>system 永远保留</td>
+      <td>agent 的规则不参与「旧轮次淘汰」</td>
+    </tr>
+    <tr>
+      <td>空历史</td>
+      <td>没有消息时不制造假消息，返回空结果</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout callout--warn">
+  <span class="callout__label">测试里的预算为什么用 <code>estimateMessagesTokens()</code> 算</span>
+  <p>如果硬编码「预算 = 50」，那么你以后微调估算公式，测试就会因为无关原因变红。用估算函数本身算预算，测试关注的是<strong>「选择逻辑」</strong>，而不是某个具体数字。这和第 3 课的经验一致：断言要建在你真正想守的规则上。</p>
+</div>
+
+<h2><span class="num">9</span>跑起来，再做三个破坏性实验</h2>
+
+<div class="codeblock">
+  <div class="codeblock__title">终端</div>
+<pre><code>pnpm exec vitest run
+pnpm exec tsc --noEmit
+pnpm lint</code></pre>
+</div>
+
+<p>预期：<strong>30 passed</strong>（原有 21 个 + 本课 9 个）。不联网也能全绿。</p>
+
+<p>下面三个实验都不联网。每改一处，<strong>先预测哪些测试会红</strong>，再跑。</p>
+
+<div class="recall">
+  <span class="recall__label">实验 A：按「条」切分，而不是按「轮」</span>
+  <p>把 <code>context.ts</code> 里这一行：</p>
+  <div class="codeblock"><pre><code>if (message.role === 'user' || turns.length === 0)</code></pre></div>
+  <p>改成 <code>if (true)</code>，让每条消息各自成为一轮。预测：哪些测试会红？为什么不是全部？</p>
+  <details>
+    <summary>展开</summary>
+    <p>实测 <strong>2/30 个测试变红</strong>：「工具轮次是原子的」和「至少保留最新一轮」。</p>
+    <p>不会全红，是因为大部分测试的预算刚好落在整条消息的边界上，按条切分碰巧得到同样的结果。真正暴露问题的是那个「预算只够半个工具轮」的场景：按条切分会把 <span class="role role--assistant">assistant(tool_calls)</span> 或 <span class="role role--tool">tool</span> 留下来，得到一份不合法的历史。<strong>测试要专门构造「边界正好切在轮次中间」的情况，才能抓住这类 bug。</strong></p>
+  </details>
+</div>
+
+<div class="recall">
+  <span class="recall__label">实验 B：原地裁剪</span>
+  <p>在 <code>trimHistory()</code> 返回之前，把结果写回原数组：</p>
+  <div class="codeblock"><pre><code>(history as ChatCompletionMessageParam[]).splice(0, history.length, ...messages)</code></pre></div>
+  <p>预测：哪些测试会红？<code>session.getHistory()</code> 还能看到完整对话吗？</p>
+  <details>
+    <summary>展开</summary>
+    <p>实测 <strong>4/30 个测试变红</strong>：两个断言「原历史长度不变」的测试、工具原子性测试（同一个 <code>history</code> 被裁了两次），以及 session 的集成测试。</p>
+    <p>集成测试会告诉你后果：<code>model.calls[1].messages</code> 看起来是对的，但 <code>session.getHistory()</code> 从 4 条变成了 2 条。用户看不到自己第一轮说了什么，<code>/clear</code> 之前的历史也永久消失了。<strong>「发出去的对」和「记录还在」是两件事，必须分别断言。</strong></p>
+  </details>
+</div>
+
+<div class="recall">
+  <span class="recall__label">实验 C：去掉「至少保留一轮」</span>
+  <p>把 <code>if (firstKeptTurn &lt; turns.length &amp;&amp; ...)</code> 里的前半段删掉，只保留预算判断。预测：预算为 0 时，结果是什么？</p>
+  <details>
+    <summary>展开</summary>
+    <p>实测 <strong>1/30 个测试变红</strong>：「至少保留最新一轮」。</p>
+    <p>所有轮次都放不进预算，结果只剩 system 前缀（或者空数组）。下一次请求会变成「没有 user 消息」的非法请求，或者干脆没什么可问的。裁剪器应该失败得<strong>诚实</strong>：宁可带着一个超大的当前轮去请求，也不要把当前问题删掉。</p>
+  </details>
+</div>
+
+<div class="callout callout--why">
+  <span class="callout__label">裁剪的三条规矩</span>
+  <ol style="margin:.4em 0 0;padding-left:1.3em">
+    <li><strong>按轮切</strong>：轮次边界是 user 消息，工具轮次原子保留或原子丢弃。</li>
+    <li><strong>只裁 prompt</strong>：<code>history</code> 是记录，不是发送缓冲区。</li>
+    <li><strong>当前轮优先</strong>：预算再紧，也要把用户这次的问题带上。</li>
+  </ol>
+</div>
+
+<h2><span class="num">10</span>检查理解</h2>
+
+<p>合上代码，凭记忆回答。</p>
+
+<div class="quiz" data-quiz>
+  <p class="quiz__question">
+    <span class="quiz__index">检查 1 / 3</span>
+    为什么不能简单地「保留最近 N 条消息」？
+  </p>
+  <div class="quiz__options">
+    <button class="quiz__option" data-correct>因为切点可能落在工具调用轮次中间，留下孤立的 tool 消息或悬空的 tool_calls</button>
+    <button class="quiz__option" data-hint="N 条消息当然可以发送；只要不破坏协议结构。">因为 API 不允许一次发送超过 N 条消息</button>
+    <button class="quiz__option" data-hint="裁剪发生在客户端，和服务器缓存是两回事。">因为服务端会缓存最近 N 条，客户端再裁会重复</button>
+    <button class="quiz__option" data-hint="费用是动机，但不是「不能按条裁」的原因。">因为按条裁剪不会降低 token 费用</button>
+  </div>
+  <div class="quiz__explain hidden">
+    真正的问题是<strong>协议完整性</strong>：<span class="role role--assistant">assistant(tool_calls)</span> 和对应的 <span class="role role--tool">tool</span> 消息必须成对出现。按轮次（user 边界）裁剪，才能保证不会切出半个工具调用。
+  </div>
+  <div class="quiz__feedback"></div>
+</div>
+
+<div class="quiz" data-quiz>
+  <p class="quiz__question">
+    <span class="quiz__index">检查 2 / 3</span>
+    裁剪之后，为什么 <code>session.getHistory()</code> 还应该返回完整历史？
+  </p>
+  <div class="quiz__options">
+    <button class="quiz__option" data-hint="历史完整并不影响发送多少；发送的是裁剪后的视图。">因为模型需要完整历史才能回答</button>
+    <button class="quiz__option" data-correct>因为「记录」和「本次发送的上下文」是两个不同的东西；裁剪只影响后者</button>
+    <button class="quiz__option" data-hint="返回完整历史不会让请求变大，只要发送时用裁剪结果。">因为完整历史会自动压缩成更小的请求</button>
+    <button class="quiz__option" data-hint="这是设计选择，不是 API 强制要求。">因为 OpenAI SDK 强制要求保留所有消息</button>
+  </div>
+  <div class="quiz__explain hidden">
+    把两者分开，记录就可以完整保存，供展示、持久化、以后做摘要使用；而每次请求只带预算内的子集。如果原地裁剪，历史会随预算永久缩水，之后想恢复或换策略都没有数据了。
+  </div>
+  <div class="quiz__feedback"></div>
+</div>
+
+<div class="quiz" data-quiz>
+  <p class="quiz__question">
+    <span class="quiz__index">检查 3 / 3</span>
+    本课的 <code>estimateTokens()</code> 和响应里的 <code>usage.prompt_tokens</code> 是什么关系？
+  </p>
+  <div class="quiz__options">
+    <button class="quiz__option" data-hint="估算器在请求发出前运行，那时还没有 usage。">它们应该完全相等，否则就是 bug</button>
+    <button class="quiz__option" data-correct>估算器用于请求前的预算；usage 是服务端给出的真实值，可用于校准估算</button>
+    <button class="quiz__option" data-hint="usage 不能反过来影响裁剪，因为裁剪必须先于请求。">usage 应该替代估算器，直接决定裁剪多少条</button>
+    <button class="quiz__option" data-hint="两者都只描述 token，不涉及费用结算。">估算器用于计费，usage 只是日志</button>
+  </div>
+  <div class="quiz__explain hidden">
+    裁剪必须发生在请求之前，所以只能用估算。响应回来后的 <code>usage.prompt_tokens</code> 是真实值，最适合拿来检查估算偏差。工程上常见的做法是：先把估算做保守，再根据真实值调整系数。
+  </div>
+  <div class="quiz__feedback"></div>
+</div>
+
+<p class="quiz__score" data-quiz-score></p>
+
+<h2><span class="num">11</span>勾选与下一步</h2>
+
+<h3>回 ROADMAP 勾选</h3>
+
+<ul class="checklist">
+  <li>阶段 2 · 上下文窗口：历史过长时会产生什么问题</li>
+  <li>阶段 2 建议实验 · 比较「保留全部历史」与「限制历史长度」的行为（本课的测试与 64k 预算就是一次对照）</li>
+</ul>
+
+<h3>下一课：把配置收进一个地方</h3>
+
+<p>阶段 2 还差最后一块：<strong>配置管理</strong>。现在模型名、<code>maxTurns</code>、<code>maxContextTokens</code> 散落在 <code>index.ts</code> 和各个默认值里，密钥靠 <code>.env</code> 直接读 <code>process.env</code>。下一课会把它们收成一个显式的配置对象，并处理两个实际问题：</p>
+
+<ul style="padding-left:1.3em">
+  <li><strong>启动时校验</strong>：没有 key、预算为负数、模型名拼错，应该在启动时失败，而不是第一次请求时才崩；</li>
+  <li><strong>可测试</strong>：配置能从测试里注入，不需要改环境变量。</li>
+</ul>
+
+<p>完成之后，阶段 2 的核心机制就齐了，可以开始阶段 3：沿 Pi 源码追踪一次完整运行。</p>
+
+<div class="callout callout--warn">
+  <span class="callout__label">本课不处理的三件事</span>
+  <p><strong>摘要压缩</strong>：丢旧轮次是最简单的策略，但会丢失信息。更高级的做法是把旧历史压成一段摘要，再放进 system 或第一条 user 消息。那需要额外一次模型调用，也要处理摘要失败。</p>
+  <p style="margin-top:.5em"><strong>当前轮自身超预算</strong>：最新一轮无论多大都会保留。真正的解法是截断超长工具结果或做子摘要。</p>
+  <p style="margin-top:.5em"><strong>并发与持久化</strong>：同一个 session 同时发两条消息仍会让历史交错；历史也只存在内存里。这两项分别在后续的「取消与错误处理」和「会话管理」中处理。</p>
+</div>
+
+<div class="callout callout--source">
+  <span class="callout__label">本课的事实边界</span>
+  <p><strong>我在本机临时副本实测过的：</strong><code>context.ts</code> / <code>context.test.ts</code>、<code>agent.ts</code> 与 <code>session.test.ts</code> 的改动通过 <code>tsc --noEmit</code> 和 ESLint；<strong>30 个测试全绿</strong>（约 0.2 秒）；在 <code>DEEPSEEK_API_KEY</code> / <code>OPENAI_API_KEY</code> 都 unset、且目录里没有 <code>.env</code> 的情况下同样全绿。三个实验的变红数量分别是 2、4、1，均为实测。</p>
+  <p style="margin-top:.6em"><strong>没有实测的：</strong>我没有用你的 key 向真实 DeepSeek API 发过请求，也没有验证「超预算请求在真实服务端的表现」。模型侧的 1M 上下文与 token 比例来自 2026-11-02 查到的官方文档；估算公式是按文档比例实现的近似值，不是官方 tokenizer。</p>
+</div>
+
+<div class="callout callout--source">
+  <span class="callout__label">参考资料</span>
+  <p><strong>必读</strong>：<a href="https://api-docs.deepseek.com/quick_start/token_usage">DeepSeek — Token &amp; Token Usage</a>。重点看字符与 token 的换算比例，以及「实际以 usage 为准」这句。</p>
+  <p style="margin-top:.7em"><strong>对照</strong>：<a href="https://api-docs.deepseek.com/quick_start/pricing">DeepSeek — Models &amp; Pricing</a>，确认 deepseek-flash 的上下文长度与输入价格。</p>
+  <p style="margin-top:.7em"><strong>接着读</strong>：<a href="https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents">Effective context engineering for AI agents</a>，看成熟团队如何区分「保留什么」和「发送什么」。</p>
+</div>
+
+</main>
+
+<footer class="lesson-footer">
+  <p><strong>一个建议：</strong>跑绿之后，先把实验 A 做一遍——看着「工具轮次是原子的」变红。这是本课最值得亲眼见一次的错误：它不会让你的程序崩溃，只会让真实 API 回一个 400，而那时你已经很难从日志里看出是哪次裁剪切的刀。</p>
+  <ul class="lesson-nav">
+    <li><a href="0004-multi-turn-session.html">第 4 课 · 让 Agent 记住上一句话</a></li>
+    <li><a href="0003-injectable-model-and-tests.html">第 3 课 · 把模型变成可替换的零件</a></li>
+    <li><a href="0002-loop-guardrails.html">第 2 课 · 给循环装上刹车与兜底</a></li>
+    <li><a href="0001-tool-call-roundtrip.html">第 1 课 · 工具调用的完整往返</a></li>
+    <li><a href="../reference/agent-loop.html">速查 · Agent Loop 骨架</a></li>
+    <li><a href="../../ROADMAP.md">总路线图</a></li>
+  </ul>
+</footer>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

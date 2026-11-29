@@ -37,17 +37,21 @@
 - **第 3 课代码已在临时副本验证**：`tsc --noEmit` 与 ESLint 均通过；6 个测试全绿（约 0.26s），且两个 key 都 unset 时同样全绿。**未对真实 DeepSeek API 发请求。**
 - **第 3 课实际落地（2026-10-22）**：用户选择 vitest（不是 `node:test`），自己写了 `model.ts` 和 `agent.test.ts` 的前两个测试；助手补完剩余 4 个测试。经用户确认，停止判据已从 `finish_reason` 白名单改为 `toolCalls.length === 0`，maxTurns 出口返回 `''`。6 个测试全绿，commit `6c28525`。**`model.ts` 仍是 eager client**（第 4 课第 4 节补懒加载）。用户未报告第 3 课三个破坏性实验的结果。
 - **第 4 课备课时实测（2026-10-22）**：会话版 `agent.ts`（`createSession` + `runLoop`）在临时副本中通过 `tsc --noEmit` 与 ESLint；10 个测试全绿（约 0.19s）；在无 `.env`、`DEEPSEEK_API_KEY` / `OPENAI_API_KEY` 都 unset 时同样全绿（前提是 `model.ts` 用懒加载 client）。破坏性实验：把 `messages` 放到模块级后 7/10 个测试变红；删除 user push 同样 7/10 变红；在 `send()` 内新建数组会让 3 个 session 测试全红（agent 测试仍通过）。**未对真实 DeepSeek API 发请求。**
+- **第 5 课备课时实测（2026-11-02）**：当前项目已有 21 个测试（agent 7 / session 6 / terminal 8），`tsc --noEmit` 与 ESLint 干净。临时副本新增 `context.ts` / `context.test.ts` 并改 `agent.ts` / `session.test.ts` / `index.ts` 后，**30 个测试全绿**（约 0.2s），无 key、无 `.env` 同样通过。破坏性实验：按条切分 2/30 变红；原地裁剪 4/30 变红；去掉「至少保留一轮」1/30 变红。**未对真实 DeepSeek API 发请求。**
+- **DeepSeek 官方文档核对（2026-11-02）**：deepseek-flash 上下文 **1M tokens**、最大输出 384K；输入（cache miss）非高峰 $0.15 / 1M、高峰 $0.3 / 1M；token 粗略比例：英文 0.3 / 字符、中文 0.6 / 字符，实际以响应 `usage` 为准。来源：`api-docs.deepseek.com/quick_start/pricing` 与 `/token_usage`，均可用 `curl -sL` 抓取正文。
 
 ## 课程进度
 
 - **第 1 课**（`lessons/0001-tool-call-roundtrip.html`）：工具调用的完整往返，无循环。用户的 `notes/tool-call.md` 显示三个协议要点已内化。
 - **第 2 课**（`lessons/0002-loop-guardrails.html`）：停止条件 + 错误处理 + MAX_STEPS 兜底，以他自己的 loop 为教材做体检。新增速查表 `reference/agent-loop.html`。**用户尚未报告四个破坏性实验的结果**；已按用户要求直接进入第 3 课。
 - **第 3 课**（`lessons/0003-injectable-model-and-tests.html`）：依赖注入（`ChatModel` 窄接口 + 懒加载 client）、fake model、6 个不依赖真实模型的测试。对应阶段 1 最后一项与阶段 2「测试策略」。**已完成（2026-10-22）**：用户改用 vitest，6 个测试全绿并提交 `6c28525`；未做第 8 节三个破坏性实验。
-- **第 4 课**（`lessons/0004-multi-turn-session.html`）：会话状态（`createSession` / `runLoop`）、历史累积、4 个 session 测试、`model.ts` 懒加载补丁。对应阶段 2「多轮对话」。**待用户跑通并反馈。**
+- **第 4 课**（`lessons/0004-multi-turn-session.html`）：会话状态（`createSession` / `runLoop`）、历史累积、4 个 session 测试、`model.ts` 懒加载补丁。对应阶段 2「多轮对话」。代码已落地（commit `0b28ee5` 还加了 terminal 渲染器与 REPL，共 21 个测试）；**用户未报告第 4 课破坏性实验的结果**。
+- **第 5 课**（`lessons/0005-context-window.html`）：上下文预算与非破坏性裁剪（`context.ts` 的 `estimateTokens` / `trimHistory`）、按 user 轮次原子裁剪、system 前缀保护、8 个 context 测试 + 1 个集成测试。对应阶段 2「上下文窗口」。**待用户跑通并反馈。**
 
 ## 待办 / 悬而未决
 
 - **尚未确认用户是否愿意加入社区**（LINUX DO / r/AI_Agents 等）。这是 RESOURCES.md 里 Wisdom 一节唯一空缺的原因。后续课程温和地提一次，若拒绝则记入 RESOURCES.md。
-- 用户**是否真的跑过 `pnpm start`** 仍未证实。第 1 课三个破坏性实验、第 2 课四个实验、第 3 课三个实验是否做过，均未知。2026-10-18 与 2026-10-22 用户都直接要求「开始下一课」，因此第 3、4 课已连续交付；后续仍应优先询问实验/测试反馈，再决定是否继续加难度。
-- 第 4 课的真实 API 演示（`pnpm start` 连续两问）未验证；用户若反馈「第二问没利用上一轮结果」，优先检查历史是否真的发给了模型。
+- 用户**是否真的跑过 `pnpm start`** 仍未证实。第 1–4 课的破坏性实验是否做过，均未知。2026-10-18、2026-10-22、2026-11-02 用户都直接要求「开始下一课」，因此第 3、4、5 课已连续交付；后续仍应优先询问实验/测试反馈，再决定是否继续加难度。
+- 第 4 课的真实 API 演示（连续两问）与第 5 课的 token 估算校准均未验证；用户若报告真实 `usage.prompt_tokens`，可把「估算 vs 实际」做成一个小实验。
 - 未验证的预测（第 2 课里已明确标注为预测）：悬空 tool_call 导致 HTTP 400；`max_tokens: 1` 是否稳定产生 `finish_reason: 'length'`；模型面对工具失败/垃圾返回值时的实际反应。
+- 阶段 2 下一课（未备课）预计为「配置管理」：显式配置对象、启动时校验 key / 预算 / 模型名，完成后阶段 2 收尾，进入阶段 3 的 Pi 源码追踪。
