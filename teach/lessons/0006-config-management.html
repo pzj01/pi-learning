@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 6 课 · 把配置收进一个地方，然后锁住它</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<header class="lesson-header">
+  <p class="lesson-header__eyebrow">AI Agent 开发 · 第 6 课</p>
+  <h1>把配置收进一个地方，然后锁住它</h1>
+  <p class="lesson-header__lead">
+    上一课结尾说「下一课把配置收进一个地方」。但实际上，你在 2026-11-29 的可运行性修复里
+    已经把它提前落地了（commit <code>8765993</code>）：<code>config.ts</code>、分层配置、
+    启动校验都在。这一课不重复造轮子，而是把这份配置层<strong>拆开审计</strong>：
+    三层各管什么、启动校验为什么必须发生在建 client 之前、以及怎样用 18 个不联网的测试
+    把「缺 key 立刻报错」和「秘密不跟着请求走」钉死。
+  </p>
+  <p class="lesson-header__meta">
+    <span>⏱ 约 40 分钟</span>
+    <span>🎯 ROADMAP 阶段 2「配置管理」</span>
+    <span>🔧 新增 <code>config.test.ts</code>，不改现有实现</span>
+  </p>
+</header>
+
+<main>
+
+<h2><span class="num">1</span>这一课要赢下什么</h2>
+
+<p>第 5 课结束时，<code>mini-agent</code> 有 30 个测试，模型名、预算、工具、密钥仍然散落在几个文件里。现在它们已经收进了显式的配置对象，但 <code>config.ts</code> 本身<strong>没有一个测试</strong>。配置层最容易出现一种假安全感：类型写得漂亮，启动时却可能带着空 key 或负数预算一路跑到第一次请求。</p>
+
+<div class="callout callout--try">
+  <span class="callout__label">本节课的小胜利</span>
+  <p>不改生产代码，只新增 <code>config.test.ts</code>，把配置层的两条底线钉死：</p>
+  <ol style="margin:.6em 0 0;padding-left:1.3em">
+    <li><strong>错误在启动时爆</strong>：缺 key、缺 baseURL、缺模型名、预算不是正数、工具不是数组，都要在第一次请求之前失败，而且错误信息能指向该改哪里；</li>
+    <li><strong>秘密不进请求体</strong>：能解释 <code>apiKey</code> / <code>baseURL</code> 为什么属于传输层，以及为什么「展开模型对象」会把它们送进 JSON body；</li>
+    <li>用临时目录测试 <code>readConfig()</code> 的四条行为：找不到文件、读 JSON、读 TS、优先级；</li>
+    <li><strong>48 个测试全绿</strong>（30 个已有 + 18 个新增），仍然不联网。</li>
+  </ol>
+</div>
+
+<div class="callout callout--why">
+  <span class="callout__label">为什么这节课没有「从零写 config.ts」</span>
+  <p>因为那份代码已经在你自己的仓库里了，而且它解决的是实际问题，不是课件里的练习题。更重要的是，<strong>读一份已经能跑的抽象，比再抄一遍更能训练工程判断</strong>：你要判断哪一层该拥有哪个字段、哪些错误必须在启动时失败、哪些行为只是碰巧成立而没有被测试保护。</p>
+  <p style="margin-top:.5em">如果发现设计里有你不认同的地方，可以在课后的「可选改进」里动手；但这一课的主线是<strong>先理解，再锁住</strong>。</p>
+</div>
+
+<h2><span class="num">2</span>先读现状：三个文件，三种职责</h2>
+
+<p>配置管理不是「把常量挪到一个文件」。它至少分成三种职责：</p>
+
+<table>
+  <thead>
+    <tr><th>文件</th><th>职责</th><th>什么时候执行</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>mini-agent.config.ts</code></td>
+      <td>描述这次部署想要什么：模型、预算、工具；从环境变量取秘密</td>
+      <td>启动时被 <code>readConfig()</code> 加载</td>
+    </tr>
+    <tr>
+      <td><code>src/config.ts</code></td>
+      <td>定义配置的形状，负责查找、加载、校验</td>
+      <td>启动时；测试里也可以直接调用</td>
+    </tr>
+    <tr>
+      <td><code>src/index.ts</code></td>
+      <td>把配置组装成 model 和 session，是唯一的启动入口</td>
+      <td>启动时一次</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/config.ts（节选，仓库现状）</div>
+<pre><code>/** 除 messages / tools 外，直接透传给 Chat Completions 的请求参数 */
+export type ModelParams = Omit&lt;ChatCompletionCreateParamsNonStreaming, 'messages' | 'tools'&gt;
+
+/** 传输层与模型调用参数；apiKey / baseURL 不进入请求体 */
+export interface ModelConfig {
+  apiKey: string
+  baseURL: string
+  params: ModelParams
+}
+
+/** Agent 的运行策略，与具体模型供应商无关 */
+export interface AgentConfig {
+  maxTurns: number
+  /** 每次请求最多携带的估算 token 数；这是成本/延迟预算，不是模型上限 */
+  maxContextTokens: number
+  tools: ToolDefinition[]
+}
+
+export interface MiniAgentConfig {
+  model: ModelConfig
+  agent: AgentConfig
+}
+
+/**
+ * 只做类型收窄与编辑器补全，不产生运行时副作用。
+ * 配置文件必须在启动时通过 validateConfig() 校验，而不是把错误留到第一次请求。
+ */
+export function defineConfig(config: MiniAgentConfig): MiniAgentConfig {
+  return config
+}
+
+const CONFIG_FILES = [
+  'mini-agent.config.json',
+  'mini-agent.config.ts',
+  'mini-agent.config.js',
+]
+
+export async function readConfig(cwd = process.cwd()): Promise&lt;MiniAgentConfig&gt; {
+  const configPath = CONFIG_FILES
+    .map(file =&gt; path.resolve(cwd, file))
+    .find(file =&gt; fs.existsSync(file))
+
+  if (!configPath)
+    throw new Error(`未找到配置文件，请在 ${cwd} 下创建 ${CONFIG_FILES.join('、')}`)
+
+  const config = path.extname(configPath) === '.json'
+    ? JSON.parse(fs.readFileSync(configPath, 'utf-8'))
+    : (await createJiti(configPath).import&lt;{ default: MiniAgentConfig }&gt;(configPath)).default
+
+  validateConfig(config)
+  return config
+}
+
+export function validateConfig(config: MiniAgentConfig): void {
+  const { model, agent } = config
+
+  if (!model?.apiKey)
+    throw new Error('缺少 API key：请设置 DEEPSEEK_API_KEY，或在配置文件的 model.apiKey 中提供')
+  if (!model.baseURL)
+    throw new Error('缺少 API baseURL：请设置 DEEPSEEK_API_BASE，或在配置文件的 model.baseURL 中提供')
+  if (!model.params?.model)
+    throw new Error('缺少 model.params.model：配置文件中没有指定模型名')
+
+  if (!Number.isInteger(agent?.maxTurns) || agent.maxTurns &lt; 1)
+    throw new Error('agent.maxTurns 必须是大于 0 的整数')
+  if (!Number.isFinite(agent?.maxContextTokens) || agent.maxContextTokens &lt; 1)
+    throw new Error('agent.maxContextTokens 必须是大于 0 的数字')
+  if (!Array.isArray(agent?.tools))
+    throw new Error('agent.tools 必须是工具数组')
+}</code></pre>
+</div>
+
+<p>读的时候注意三件事：</p>
+
+<ul style="padding-left:1.3em">
+  <li><strong><code>defineConfig</code> 什么都不做</strong>。它只是让编辑器在配置文件里给你补全和类型检查。它<strong>不是</strong>校验器。</li>
+  <li><strong><code>readConfig</code> 负责「找到 + 读出来 + 校验完」</strong>。校验放在返回之前，调用方拿到的配置要么合法，要么根本没拿到。</li>
+  <li><strong>秘密从环境变量来</strong>。配置文件本身可以提交进 git；<code>.env</code> 被 <code>.gitignore</code> 挡住。这个分工不能反过来。</li>
+</ul>
+
+<h2><span class="num">3</span>三层配置：传输、参数、策略</h2>
+
+<p>把字段按<strong>所有权</strong>分层，比按文件分层更重要。当前实现其实是三层：</p>
+
+<table>
+  <thead>
+    <tr><th>层</th><th>字段</th><th>谁拥有它</th><th>能进请求体吗</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>传输层</strong></td>
+      <td><code>apiKey</code> / <code>baseURL</code></td>
+      <td>部署环境</td>
+      <td><strong>不能</strong>；它们进的是 client 构造器和 HTTP header</td>
+    </tr>
+    <tr>
+      <td><strong>请求参数</strong></td>
+      <td><code>model</code> / <code>reasoning_effort</code> / <code>tool_choice</code> / <code>max_completion_tokens</code> / <code>stream</code></td>
+      <td>模型适配器</td>
+      <td>能；这就是 <code>ModelParams</code> 的用途</td>
+    </tr>
+    <tr>
+      <td><strong>Agent 策略</strong></td>
+      <td><code>maxTurns</code> / <code>maxContextTokens</code> / <code>tools</code></td>
+      <td>Agent 自己</td>
+      <td>工具 schema 能；预算和轮数不能</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>为什么 <code>ModelParams</code> 要 <code>Omit</code> 掉 <code>messages</code> 和 <code>tools</code></h3>
+
+<p><code>messages</code> 和 <code>tools</code> 是<strong>每次请求都不一样</strong>的东西：消息随对话增长，工具由 agent 策略注入。它们不该出现在「启动时的静态配置」里。</p>
+
+<p><code>Omit&lt;ChatCompletionCreateParamsNonStreaming, 'messages' | 'tools'&gt;</code> 把这条边界写进了类型系统：如果你哪天想往 <code>model.params</code> 里塞 <code>messages</code>，TypeScript 会直接报错。这不是靠注释和自觉，而是靠编译器。</p>
+
+<div class="callout callout--why">
+  <span class="callout__label">为什么 <code>tools</code> 放在 <code>AgentConfig</code>，却又要传给 <code>model.completion()</code></span>
+  <p>「这个 agent 会做什么」是 Agent 的策略；但模型每次请求都需要看到工具的 schema，才能决定调不调用。所以同一份 <code>ToolDefinition</code> 有两种身份：</p>
+  <ul style="margin:.5em 0 0;padding-left:1.3em">
+    <li>对本地：带 <code>execute</code> 函数，可以真正执行；</li>
+    <li>对模型：只有 <code>type</code> / <code>function.name</code> / <code>parameters</code> 这些可序列化字段。</li>
+  </ul>
+  <p style="margin-top:.5em">这也是为什么 <code>tools</code> 不能简单地放进 JSON 配置文件：JSON 里没有函数。用 TS 配置文件可以直接 <code>import</code> 工具；将来若想支持纯 JSON，就需要「按名字从注册表解析工具」这一层。</p>
+</div>
+
+<h2><span class="num">4</span>一个真实的教训：不要在请求里展开 <code>this</code></h2>
+
+<p>commit <code>8765993</code> 的 message 里记了一条修复：<em>停止把 <code>this</code> 展开进请求参数，它会把 <code>apiKey</code> 和 <code>completion</code> 函数一起泄漏进请求体。</em>这个 bug 值得单独看，因为它不是语法错误，而是<strong>对象形状的边界失守</strong>。</p>
+
+<p>出问题的写法大致是这样（示意，不是仓库里的最终代码）：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">反例：让「模型对象」直接等于「请求参数」</div>
+<pre><code>interface ChatModel extends ModelConfig, ModelParams {
+  completion: (messages: ChatCompletionMessageParam[]) =&gt; Promise&lt;DeepseekChatCompletion&gt;
+}
+
+const model: ChatModel = {
+  ...config.model,        // 含 apiKey / baseURL
+  ...config.model.params, // 含 model / reasoning_effort / …
+  completion(messages) {
+    return client.chat.completions.create({
+      ...this,            // ← 把整个对象摊进请求体
+      messages,
+    })
+  },
+}</code></pre>
+</div>
+
+<p>结果：请求 JSON 里除了 <code>model</code>、<code>reasoning_effort</code> 这些合法参数，还会多出 <code>apiKey</code> 和 <code>baseURL</code>。<code>completion</code> 因为是函数，会被 <code>JSON.stringify</code> 丢掉，但<strong>字符串形式的秘密不会</strong>。</p>
+
+<div class="callout callout--warn">
+  <span class="callout__label">后果有多严重？</span>
+  <p><strong>可以确定的是：</strong>密钥离开了进程，进入了发往第三方的 HTTP body。它可能被服务端日志、代理、抓包工具看到。</p>
+  <p style="margin-top:.5em"><strong>尚未实测的是：</strong>DeepSeek 对未知字段是忽略还是返回 400。不同 OpenAI 兼容实现的行为不一样。不要依赖「多传了字段但服务端可能不在乎」来兜底——<strong>这是安全问题，不是兼容性问题。</strong></p>
+</div>
+
+<p>当前实现把两件事拆开了：传输层闭包在 <code>createModel</code> 里，请求体只由 <code>params</code> 显式构造：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/model.ts（节选，仓库现状）</div>
+<pre><code>export function createModel(config: ModelConfig): ChatModel {
+  const client = new OpenAI({
+    apiKey: config.apiKey,
+    baseURL: config.baseURL,
+  })
+  const params = config.params
+
+  return {
+    ...params,
+    completion(messages, tools) {
+      return client.chat.completions.create({
+        ...params,
+        messages,
+        ...(tools &amp;&amp; tools.length &gt; 0 ? { tools } : {}),
+      })
+    },
+  }
+}</code></pre>
+</div>
+
+<p>注意 <code>ChatModel extends ModelParams</code> 这件事本身没有错：terminal 需要读 <code>model.model</code>、<code>model.reasoning_effort</code> 来展示信息。错的是<strong>把「可读的模型表面」当成「可直接发送的请求体」</strong>。</p>
+
+<div class="callout callout--why">
+  <span class="callout__label">本课最重要的一条边界</span>
+  <p><strong>传输层只进 client 构造器，永远不进 <code>chat.completions.create()</code>。</strong>请求体应当是显式列出来的白名单，而不是「把某个对象展开，然后指望里面没有多余字段」。</p>
+  <p style="margin-top:.5em">这条规则和第 1 课的协议不变式是同一类东西：<strong>不要靠运气维持正确性。</strong></p>
+</div>
+
+<h2><span class="num">5</span>启动时校验：把错误提前到能看懂的时候</h2>
+
+<p>看 <code>validateConfig</code> 的检查顺序，会发现它在做两类事：</p>
+
+<table>
+  <thead>
+    <tr><th>检查</th><th>失败时会发生什么（如果没有它）</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>apiKey</code> / <code>baseURL</code> 非空</td>
+      <td>SDK 在构造 client 时抛出 <code>Missing credentials</code>，但不会告诉你该设哪个环境变量</td>
+    </tr>
+    <tr>
+      <td><code>params.model</code> 非空</td>
+      <td>第一次请求才失败，而且错误来自服务端参数校验</td>
+    </tr>
+    <tr>
+      <td><code>maxTurns</code> 是正整数</td>
+      <td><code>0</code> 会让循环一次都不跑；<code>1.5</code> 会让「第 1.5 轮」这种语义变得可疑</td>
+    </tr>
+    <tr>
+      <td><code>maxContextTokens</code> 是有限正数</td>
+      <td><code>Infinity</code> 会让裁剪器以为预算无限；<code>NaN</code> 会让所有比较都变成 <code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>tools</code> 是数组</td>
+      <td>循环里遍历工具时才会炸，离配置错误很远</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>为什么 <code>isInteger</code> 和 <code>isFinite</code> 都不能省</h3>
+
+<p>很容易把数值校验写成 <code>value &gt; 0</code>。它挡不住 <code>1.5</code>、<code>NaN</code> 和 <code>Infinity</code>：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">几个容易记反的比较</div>
+<pre><code>1.5 &gt; 0        // true   —— 但它不是整数轮数
+NaN &gt; 0        // false  —— 所以 value &gt; 0 能挡住 NaN
+NaN &lt; 1        // false  —— 所以 !(value &lt; 1) 挡不住 NaN
+Infinity &gt; 0   // true   —— 预算无限大
+Infinity &lt; 1   // false</code></pre>
+</div>
+
+<p>当前实现用的是 <code>!Number.isInteger(x) || x &lt; 1</code> 和 <code>!Number.isFinite(x) || x &lt; 1</code>：先明确「它必须是什么类型」，再检查范围。这比单纯比较大小更难写错，也更容易让测试精确地盯住每一种非法值。</p>
+
+<h3><code>defineConfig</code> 管编译期，<code>validateConfig</code> 管运行时</h3>
+
+<p>这两件事经常被混为一谈。配置文件可能是 <code>.json</code>、<code>.js</code>，它们完全不经过 TypeScript 的检查；即使是 <code>.ts</code>，类型断言和 <code>as any</code> 也能绕过编译器。<strong>类型描述的是「我期望的形状」，校验确认的是「这次实际拿到的形状」。</strong></p>
+
+<div class="callout callout--source">
+  <span class="callout__label">当前启动路径</span>
+  <p><code>index.ts</code> 的 <code>main()</code> 先 <code>await readConfig()</code>，再 <code>createModel(config.model)</code>，最后 <code>createSession(...)</code>。任何一步抛错都会被最外层的 <code>main().catch()</code> 接住，打印错误并把 <code>process.exitCode</code> 设为 <code>1</code>。</p>
+  <p style="margin-top:.5em">也就是说：<strong>配置不合法时，进程根本走不到第一次模型请求。</strong>这就是「fail fast」在工程上的具体含义——不是报错快，而是<strong>在还能指出原因的位置报错</strong>。</p>
+</div>
+
+<h2><span class="num">6</span>动手：写 18 个测试</h2>
+
+<p>在 <code>mini-agent/src/</code> 下新建 <code>config.test.ts</code>。它只测两样东西：<code>validateConfig()</code> 的规则，以及 <code>readConfig()</code> 的组装行为。不需要 key，也不会碰项目里的真实配置文件。</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/config.test.ts（新建）</div>
+<pre><code>import type { MiniAgentConfig } from './config'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { readConfig, validateConfig } from './config'
+
+/** 每个测试拿一份新的合法配置，避免测试之间互相污染 */
+function validConfig(): MiniAgentConfig {
+  return {
+    model: {
+      apiKey: 'sk-test',
+      baseURL: 'https://api.deepseek.com',
+      params: { model: 'deepseek-flash' },
+    },
+    agent: {
+      maxTurns: 3,
+      maxContextTokens: 1000,
+      tools: [],
+    },
+  }
+}
+
+const tempDirs: string[] = []
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mini-agent-config-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() =&gt; {
+  for (const dir of tempDirs.splice(0))
+    fs.rmSync(dir, { recursive: true, force: true })
+})
+
+describe('validateConfig', () =&gt; {
+  it('接受完整且合法的配置', () =&gt; {
+    expect(() =&gt; validateConfig(validConfig())).not.toThrow()
+  })
+
+  it('缺少 apiKey 时在启动阶段报错', () =&gt; {
+    const config = validConfig()
+    config.model.apiKey = ''
+    expect(() =&gt; validateConfig(config)).toThrow(/DEEPSEEK_API_KEY/)
+  })
+
+  it('缺少 baseURL 时在启动阶段报错', () =&gt; {
+    const config = validConfig()
+    config.model.baseURL = ''
+    expect(() =&gt; validateConfig(config)).toThrow(/DEEPSEEK_API_BASE/)
+  })
+
+  it('缺少模型名时报错', () =&gt; {
+    const config = validConfig()
+    // 类型上 model 必填，但 JSON 配置在运行时可能缺字段；校验不能依赖类型
+    ;(config.model.params as { model?: string }).model = undefined
+    expect(() =&gt; validateConfig(config)).toThrow(/model\.params\.model/)
+  })
+
+  it.each([0, -1, 1.5, Number.NaN])('maxTurns 为 %s 时报错', (maxTurns) =&gt; {
+    const config = validConfig()
+    config.agent.maxTurns = maxTurns
+    expect(() =&gt; validateConfig(config)).toThrow(/maxTurns/)
+  })
+
+  it.each([0, -1, Number.POSITIVE_INFINITY, Number.NaN])('maxContextTokens 为 %s 时报错', (maxContextTokens) =&gt; {
+    const config = validConfig()
+    config.agent.maxContextTokens = maxContextTokens
+    expect(() =&gt; validateConfig(config)).toThrow(/maxContextTokens/)
+  })
+
+  it('tools 不是数组时报错', () =&gt; {
+    const config = validConfig()
+    ;(config.agent as { tools?: unknown }).tools = 'calculator'
+    expect(() =&gt; validateConfig(config)).toThrow(/tools/)
+  })
+})
+
+describe('readConfig', () =&gt; {
+  it('找不到配置文件时给出可操作的错误', async () =&gt; {
+    await expect(readConfig(makeTempDir())).rejects.toThrow(/mini-agent\.config/)
+  })
+
+  it('读取 JSON 配置并返回同一份内容', async () =&gt; {
+    const dir = makeTempDir()
+    const expected = validConfig()
+    fs.writeFileSync(path.join(dir, 'mini-agent.config.json'), JSON.stringify(expected))
+    await expect(readConfig(dir)).resolves.toEqual(expected)
+  })
+
+  it('通过 jiti 读取 TypeScript 配置', async () =&gt; {
+    const dir = makeTempDir()
+    const expected = validConfig()
+    fs.writeFileSync(
+      path.join(dir, 'mini-agent.config.ts'),
+      `export default ${JSON.stringify(expected)}\n`,
+    )
+    await expect(readConfig(dir)).resolves.toEqual(expected)
+  })
+
+  it('同时存在 JSON 和 TS 时优先生效 JSON', async () =&gt; {
+    const dir = makeTempDir()
+    const jsonConfig = validConfig()
+    jsonConfig.agent.maxTurns = 7
+    const tsConfig = validConfig()
+    tsConfig.agent.maxTurns = 9
+    fs.writeFileSync(path.join(dir, 'mini-agent.config.json'), JSON.stringify(jsonConfig))
+    fs.writeFileSync(path.join(dir, 'mini-agent.config.ts'), `export default ${JSON.stringify(tsConfig)}\n`)
+    await expect(readConfig(dir)).resolves.toEqual(jsonConfig)
+  })
+
+  it('读到非法配置时，在返回前就校验失败', async () =&gt; {
+    const dir = makeTempDir()
+    const broken = validConfig()
+    broken.agent.maxTurns = 0
+    fs.writeFileSync(path.join(dir, 'mini-agent.config.json'), JSON.stringify(broken))
+    await expect(readConfig(dir)).rejects.toThrow(/maxTurns/)
+  })
+})</code></pre>
+</div>
+
+<h3>每个测试在守什么</h3>
+
+<table>
+  <thead>
+    <tr><th>测试</th><th>它守的规则</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>合法配置不抛错</td>
+      <td>校验器不能把正常输入也拦下来；这是所有「拒绝」测试的对照组</td>
+    </tr>
+    <tr>
+      <td>缺 apiKey / baseURL / 模型名</td>
+      <td>三个必填字段各自有可操作的错误信息，而且能指向环境变量或字段名</td>
+    </tr>
+    <tr>
+      <td><code>maxTurns</code> 的 4 个非法值</td>
+      <td><code>0</code>、负数、小数、<code>NaN</code> 都不能通过；只写 <code>&gt; 0</code> 会漏掉小数和 NaN</td>
+    </tr>
+    <tr>
+      <td><code>maxContextTokens</code> 的 4 个非法值</td>
+      <td>同上，额外覆盖 <code>Infinity</code>；「有限」和「正数」是两件事</td>
+    </tr>
+    <tr>
+      <td><code>tools</code> 不是数组</td>
+      <td>运行时类型错误在配置阶段就被抓住，而不是等循环去遍历它</td>
+    </tr>
+    <tr>
+      <td>找不到配置文件</td>
+      <td>错误信息里要出现文件名，用户才知道该创建什么</td>
+    </tr>
+    <tr>
+      <td>读取 JSON / TS</td>
+      <td>两条加载路径都真的能工作；TS 路径经过 jiti，不是想当然</td>
+    </tr>
+    <tr>
+      <td>JSON 优先于 TS</td>
+      <td>把隐式的文件查找顺序变成被测试保护的行为；以后改顺序会立刻被发现</td>
+    </tr>
+    <tr>
+      <td>读到非法配置会在返回前失败</td>
+      <td>最重要的集成点：<code>readConfig</code> 确实调用了 <code>validateConfig</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout callout--why">
+  <span class="callout__label">为什么测试要自己建临时目录</span>
+  <p><code>readConfig(cwd)</code> 的第一个参数是目录，这正是为测试留的缝。每个测试用 <code>fs.mkdtempSync()</code> 建一个独立目录，写完文件再调用；<code>afterEach</code> 统一删除。这样测试<strong>不依赖仓库里真实存在的 <code>mini-agent.config.ts</code></strong>，也不会因为开发者本地改了配置而变红。</p>
+  <p style="margin-top:.5em">如果测试直接读项目根目录，它会同时依赖「文件存在」「环境变量已设置」「当前机器是 DeepSeek」三个外部条件——那不是单元测试，是环境探测。</p>
+</div>
+
+<h2><span class="num">7</span>跑起来，再做四个破坏性实验</h2>
+
+<div class="codeblock">
+  <div class="codeblock__title">在 mini-agent/ 下运行</div>
+<pre><code>pnpm exec vitest run      # 预期 48 passed
+pnpm exec tsc --noEmit    # 无输出
+pnpm exec eslint .        # 无输出</code></pre>
+</div>
+
+<p>下面四个实验都不联网。每改一处，<strong>先预测哪些测试会红</strong>，再跑。它们都很小，但每一个都在说明「测试到底盯住了什么」。</p>
+
+<div class="recall">
+  <span class="recall__label">实验 A：让 <code>readConfig</code> 不再调用 <code>validateConfig</code></span>
+  <p>把 <code>readConfig()</code> 返回前的 <code>validateConfig(config)</code> 删掉。预测：<code>validateConfig</code> 的 13 个单元测试还会通过吗？哪个测试会红？</p>
+  <details>
+    <summary>展开</summary>
+    <p>实测 <strong>1/48 变红</strong>：只有「读到非法配置时，在返回前就校验失败」。</p>
+    <p>13 个 <code>validateConfig</code> 单元测试全部通过，因为它们直接调用校验器，不关心谁在什么时候调用它。<strong>单元测试证明规则正确，集成测试证明规则真的被接上了。</strong>这就是为什么两层都要有。</p>
+  </details>
+</div>
+
+<div class="recall">
+  <span class="recall__label">实验 B：把 <code>maxTurns</code> 的整数校验删掉</span>
+  <p>把 <code>!Number.isInteger(agent?.maxTurns) || agent.maxTurns &lt; 1</code> 改成 <code>agent.maxTurns &lt; 1</code>。预测：<code>1.5</code> 会通过吗？<code>NaN</code> 呢？</p>
+  <details>
+    <summary>展开</summary>
+    <p>实测 <strong>2/48 变红</strong>：<code>1.5</code> 和 <code>NaN</code>。</p>
+    <p><code>1.5 &lt; 1</code> 是 <code>false</code>，所以小数蒙混过关；<code>NaN &lt; 1</code> 也是 <code>false</code>，所以 <code>NaN</code> 同样过关。<code>Number.isInteger(NaN)</code> 才是 <code>false</code>。不要用范围比较来表达「必须是整数」。</p>
+  </details>
+</div>
+
+<div class="recall">
+  <span class="recall__label">实验 C：把 <code>maxContextTokens</code> 的有限性校验删掉</span>
+  <p>把 <code>!Number.isFinite(...) || ... &lt; 1</code> 改成 <code>... &lt; 1</code>。预测：<code>Infinity</code> 会发生什么？为什么 <code>NaN</code> 也会一起红？</p>
+  <details>
+    <summary>展开</summary>
+    <p>实测 <strong>2/48 变红</strong>：<code>Infinity</code> 和 <code>NaN</code>。</p>
+    <p><code>Infinity &lt; 1</code> 是 <code>false</code>，无限预算被当成合法值；<code>NaN &lt; 1</code> 也是 <code>false</code>，所以 <code>NaN</code> 一起漏过去。<code>Number.isFinite()</code> 同时挡住这两个，而 <code>&gt; 0</code> 只能挡住 NaN（因为 <code>NaN &gt; 0</code> 是 false），挡不住 Infinity。</p>
+  </details>
+</div>
+
+<div class="recall">
+  <span class="recall__label">实验 D：反转配置文件优先级</span>
+  <p>把 <code>CONFIG_FILES</code> 的顺序改成 <code>['mini-agent.config.ts', 'mini-agent.config.js', 'mini-agent.config.json']</code>。预测：哪个测试会红？这个行为原本有文档吗？</p>
+  <details>
+    <summary>展开</summary>
+    <p>实测 <strong>1/48 变红</strong>：「同时存在 JSON 和 TS 时优先生效 JSON」。</p>
+    <p>改动之前，这个优先级只存在于数组顺序里，代码注释和 README 都没写。<strong>测试的价值之一，就是把「碰巧如此」变成「承诺如此」</strong>：以后如果有人改顺序，至少会看到一条失败，而不是让线上的配置文件悄悄换了一份。</p>
+  </details>
+</div>
+
+<div class="callout callout--warn">
+  <span class="callout__label">不要用「红了几个」判断测试质量</span>
+  <p>这四个实验只有一个或两个测试变红，但每一个都精确指向一条规则。反过来说，如果你改了一处，红了 20 个测试，往往说明测试之间耦合太重，或者断言建在了实现细节上。<strong>好的测试是瞄准镜，不是散弹枪。</strong></p>
+</div>
+
+<h2><span class="num">8</span>可选实验：让真实 <code>usage</code> 校准估算</h2>
+
+<p>第 5 课的 <code>estimateTokens()</code> 是按字符比例估算的，不是官方 tokenizer。现在配置层已经能明确地管理预算，正好可以做一次「估算 vs 实际」的对照。<strong>这个实验需要真实 key，会产生一次极小的请求费用；不做也不影响本课完成。</strong></p>
+
+<p>临时在 <code>agent.ts</code> 的循环里加一行（调试完就删，不要提交）：</p>
+
+<div class="codeblock">
+  <div class="codeblock__title">mini-agent/src/agent.ts（临时调试行）</div>
+<pre><code>import { estimateMessagesTokens, trimHistory } from './context'  // 临时多导一个
+
+const completion = await model.completion(messages, tools)
+console.log('estimated:', estimateMessagesTokens(messages), 'actual:', completion.usage?.prompt_tokens)</code></pre>
+</div>
+
+<p>跑一句短问题和一句带工具调用的问题，记录两个数字的比值。如果实际值明显更高，说明估算偏乐观，应该把 <code>maxContextTokens</code> 调低，或者给估算值乘一个安全系数。如果差不多，说明当前比例足够用。</p>
+
+<div class="callout callout--source">
+  <span class="callout__label">事实边界</span>
+  <p>我没有用你的 key 发过请求，所以上面这一步<strong>没有实测</strong>。DeepSeek 文档说实际 token 以响应里的 <code>usage</code> 为准，这个字段在 Chat Completions 响应里是标准字段；但不同模型、不同工具 schema 下的偏差有多大，需要你本机跑一次才知道。</p>
+</div>
+
+<h2><span class="num">9</span>检查理解</h2>
+
+<p>合上代码，凭记忆回答。</p>
+
+<div class="quiz" data-quiz>
+  <p class="quiz__question">
+    <span class="quiz__index">检查 1 / 3</span>
+    <code>apiKey</code> 和 <code>baseURL</code> 为什么不能放进 <code>model.params</code>？
+  </p>
+  <div class="quiz__options">
+    <button class="quiz__option" data-correct>它们是传输层凭据，不属于 Chat Completions 请求体；展开配置对象时可能被序列化出去</button>
+    <button class="quiz__option" data-hint="检查发生在 client 构造阶段，和 params 里放什么无关。">因为 SDK 会在构造 client 时检查 params</button>
+    <button class="quiz__option" data-hint="params 里本来就有 model 字符串、stream 布尔值。">因为 params 只能放数字</button>
+    <button class="quiz__option" data-hint="鉴权走 HTTP header，不走 JSON body。">因为服务端需要 apiKey 才能计费</button>
+  </div>
+  <div class="quiz__explain hidden">
+    <code>apiKey</code> 和 <code>baseURL</code> 描述的是「向谁发、以什么身份发」，它们进入的是 <code>new OpenAI(...)</code> 和 HTTP header；<code>params</code> 描述的是「这次补全要什么」。两者混在一起，一旦用对象展开构造请求体，秘密就会跟着 JSON 一起出去。
+  </div>
+  <div class="quiz__feedback"></div>
+</div>
+
+<div class="quiz" data-quiz>
+  <p class="quiz__question">
+    <span class="quiz__index">检查 2 / 3</span>
+    <code>defineConfig()</code> 已经提供了类型，为什么还需要 <code>validateConfig()</code>？
+  </p>
+  <div class="quiz__options">
+    <button class="quiz__option" data-hint="它只是原样返回传入的对象，没有副作用。">因为 defineConfig 会修改对象</button>
+    <button class="quiz__option" data-hint="类型检查覆盖了 TS 代码，但覆盖不了运行时数据。">因为 TypeScript 不检查函数参数</button>
+    <button class="quiz__option" data-correct>因为类型只在编译期生效；JSON/JS 配置和运行时值都可能不合法</button>
+    <button class="quiz__option" data-hint="validateConfig 只抛错，不填默认值。">因为 validateConfig 负责填充默认值</button>
+  </div>
+  <div class="quiz__explain hidden">
+    <code>defineConfig()</code> 是恒等函数，作用只是让编辑器在配置文件里做类型检查。JSON 配置完全不经过 TypeScript；即使是 TS 配置，<code>as any</code>、运行时拼出来的对象也能绕过编译器。启动校验面对的是<strong>实际拿到的值</strong>，这是类型系统管不到的部分。
+  </div>
+  <div class="quiz__feedback"></div>
+</div>
+
+<div class="quiz" data-quiz>
+  <p class="quiz__question">
+    <span class="quiz__index">检查 3 / 3</span>
+    删掉 <code>readConfig()</code> 里的 <code>validateConfig(config)</code> 调用后，为什么只有 1 个测试变红？
+  </p>
+  <div class="quiz__options">
+    <button class="quiz__option" data-hint="只有 readConfig 的测试会读临时文件。">因为其他测试也直接读文件</button>
+    <button class="quiz__option" data-hint="validateConfig 本身有 13 个测试覆盖。">因为 validateConfig 没被测试覆盖</button>
+    <button class="quiz__option" data-hint="vitest run 每次都会重新执行。">因为 vitest 缓存了上一次结果</button>
+    <button class="quiz__option" data-correct>单元测试直接调用 validateConfig 仍然通过；只有覆盖读文件组装路径的集成测试会红</button>
+  </div>
+  <div class="quiz__explain hidden">
+    这正好说明两层测试各自的作用：13 个单元测试证明「规则本身正确」，1 个集成测试证明「规则被接在正确的位置」。只保留单元测试，你可以在 <code>readConfig</code> 完全忘记校验的情况下拿到一片绿色。
+  </div>
+  <div class="quiz__feedback"></div>
+</div>
+
+<p class="quiz__score" data-quiz-score></p>
+
+<h2><span class="num">10</span>勾选与下一步</h2>
+
+<h3>回 ROADMAP 勾选</h3>
+
+<ul class="checklist">
+  <li>阶段 2 · 配置管理：模型名称、API 地址、密钥和运行参数如何管理</li>
+  <li>阶段 2 · 测试策略：核心配置逻辑可以在不依赖真实模型和密钥的情况下测试</li>
+</ul>
+
+<p>到这里，阶段 2 的七项核心机制都已经有对应的代码和测试：多轮对话、工具调用状态、错误处理、停止条件、上下文窗口、配置管理、测试策略。<strong>但按路线图的规则，只有你能用自己的话解释、并且有测试或实验结果支撑时，才去勾选。</strong>如果某一项还说不清，宁可留着，也不要因为课件写了就标记完成。</p>
+
+<h3>下一课：进入阶段 3，沿 Pi 源码追踪一次运行</h3>
+
+<p>你的实现和 Pi 的实现在结构上已经足够接近，可以开始对照阅读了。下一课不会通读整个仓库，只追踪一条路径：<strong>用户输入如何进入 agent、消息如何到达模型、模型响应如何被处理、工具如何执行、循环如何继续或结束。</strong></p>
+
+<p>开始前先做两件准备（下一课会用到）：</p>
+
+<ol style="padding-left:1.3em">
+  <li>把 Pi 仓库克隆到本地：<code>git clone https://github.com/badlogic/pi-mono</code>；</li>
+  <li>记录当前 commit：<code>git rev-parse HEAD</code>。源码会变，笔记里要写清楚读的是哪个版本。</li>
+</ol>
+
+<p>然后打开 <code>packages/agent/src/agent-loop.ts</code>，先只找入口和循环，不要陷进工具注册、终端渲染这些支线。带着一个问题读：<strong>它在哪里做了和你 <code>runAgent()</code> 相同的决定？哪里做得不一样？</strong></p>
+
+<div class="callout callout--warn">
+  <span class="callout__label">本课不处理的三件事</span>
+  <p><strong>密钥轮换与密钥管理服务</strong>：当前密钥来自 <code>.env</code>，适合本地学习。生产环境通常需要 secret manager、权限隔离和轮换策略，那属于部署话题。</p>
+  <p style="margin-top:.5em"><strong>配置热更新与多模型路由</strong>：<code>readConfig()</code> 只在启动时跑一次。运行中换配置、按请求选模型、每会话覆盖预算，都需要额外的生命周期设计，当前不做。</p>
+  <p style="margin-top:.5em"><strong>引入 schema 校验库</strong>：手写 6 个检查已经够用。如果配置字段增长到几十个、需要嵌套校验和错误路径，再考虑 zod 之类的工具；现在加依赖只会增加一层抽象成本。</p>
+</div>
+
+<div class="callout callout--source">
+  <span class="callout__label">本课的事实边界</span>
+  <p><strong>我在你的仓库和临时副本里实测过的：</strong>当前仓库基线是 30 个测试全绿，<code>tsc --noEmit</code> 与 ESLint 干净。把上面的 <code>config.test.ts</code> 放进临时副本后，<strong>48 个测试全绿</strong>（约 0.25 秒），<code>tsc --noEmit</code> 与 ESLint 同样通过；临时副本不含 <code>.env</code>，并清空了 <code>DEEPSEEK_*</code> / <code>OPENAI_*</code> 环境变量后依然全绿。</p>
+  <p style="margin-top:.6em"><strong>破坏性实验 A/B/C/D 的变红数量 1、2、2、1，均为实测。</strong></p>
+  <p style="margin-top:.6em"><strong>没有实测的：</strong>我没有用你的 key 向真实 DeepSeek API 发过请求；也没有验证服务端收到未知字段（如泄漏的 <code>apiKey</code>）时到底忽略还是返回 400。第 4 节的后果分析中，只有「秘密进入 HTTP body」是确定的，服务端行为是推断。</p>
+</div>
+
+<div class="callout callout--source">
+  <span class="callout__label">参考资料</span>
+  <p><strong>必读</strong>：<a href="https://api-docs.deepseek.com/quick_start/pricing">DeepSeek — Models &amp; Pricing</a>，确认 <code>deepseek-flash</code> 的模型名和上下文上限。</p>
+  <p style="margin-top:.7em"><strong>对照</strong>：<a href="https://platform.openai.com/docs/api-reference/chat/create">OpenAI — Chat Completions 请求参数</a>。重点看哪些字段属于请求体、鉴权放在哪里。本环境抓不到 OpenAI 文档正文，链接供你在浏览器里打开。</p>
+  <p style="margin-top:.7em"><strong>本机</strong>：commit <code>8765993</code> 的提交信息，记录了这次配置分层和请求体泄漏修复的来龙去脉；用 <code>git show 8765993</code> 查看。</p>
+</div>
+
+</main>
+
+<footer class="lesson-footer">
+  <p><strong>一个建议：</strong>先做实验 A。看着 13 个单元测试全绿、只有 1 个集成测试变红，你会真正理解「测了函数」和「测了接线」是两回事——这也是后面读 Pi 源码时最需要的能力：分清哪个函数负责什么，以及谁在什么时候调用它。</p>
+  <ul class="lesson-nav">
+    <li><a href="0005-context-window.html">第 5 课 · 历史越来越长，然后呢？</a></li>
+    <li><a href="0004-multi-turn-session.html">第 4 课 · 让 Agent 记住上一句话</a></li>
+    <li><a href="0003-injectable-model-and-tests.html">第 3 课 · 把模型变成可替换的零件</a></li>
+    <li><a href="0002-loop-guardrails.html">第 2 课 · 给循环装上刹车与兜底</a></li>
+    <li><a href="0001-tool-call-roundtrip.html">第 1 课 · 工具调用的完整往返</a></li>
+    <li><a href="../reference/agent-loop.html">速查 · Agent Loop 骨架</a></li>
+    <li><a href="../../ROADMAP.md">总路线图</a></li>
+  </ul>
+</footer>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>
